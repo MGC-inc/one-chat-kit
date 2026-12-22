@@ -48,6 +48,25 @@ class Guard(unittest.TestCase):
             self.assertEqual(json.loads(out)["hookSpecificOutput"]["permissionDecision"], "deny")
 
 
+class Keep(unittest.TestCase):
+    def test_old_failures_and_finished_files(self):
+        with tempfile.TemporaryDirectory() as folder:
+            (Path(folder) / "a.txt").write_text("できた")
+            run = lambda *a, **k: subprocess.run([sys.executable, KIT / "guards/keep.py", *a], cwd=folder, capture_output=True, text=True, **k)
+            run("case", "a.txtに「できた」がある", "--check", "grep -q できた a.txt")
+            run("finish", "a.txt", "--words", "これで完成")
+            self.assertEqual(run("test").returncode, 0)
+            stop = lambda name: run("hook", input=json.dumps({"tool_input": {"file_path": name}, "cwd": folder})).stdout
+            self.assertIn("deny", stop("a.txt"))
+            self.assertIn("deny", stop(".keep.json"))
+            self.assertEqual(stop("b.txt"), "")
+            (Path(folder) / "a.txt").write_text("こわれた")
+            done = run("test")
+            self.assertEqual((done.returncode, done.stdout.count("×")), (1, 2))
+            run("reopen", "a.txt")
+            self.assertEqual(stop("a.txt"), "")
+
+
 class Download(unittest.TestCase):
     def test_hook(self):
         stop = lambda c: download.hook({"tool_input": {"command": c}})

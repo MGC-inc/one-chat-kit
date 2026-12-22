@@ -17,6 +17,7 @@ CLIは、AIが文字で呼び出す小さなプログラムのこと。あなた
 | CLIの一覧を全部のチャットにつなぐCLI | 一覧は1か所。AIは必要なときだけ探す。説明の重さも量れる | [`toolbox/`](toolbox/toolbox.py) |
 | 見守りCLI | AIが途中で止まったり、それたりしたら、別のAIが一言かける | [`watcher/`](watcher/watcher.py) |
 | 止める場所を自分で決めるCLI | パソコンを丸ごと消すような命令と、触らせないフォルダを止める | [`guards/guard.py`](guards/guard.py) |
+| 前にできたことを壊させないCLI | 見つけた失敗を毎回確かめる（回帰テスト）。完成と認めたファイルは、AIに書き換えさせない | [`guards/keep.py`](guards/keep.py) |
 | 検査してから受け取るCLI | GitHubのファイルを、ウイルス検査に通してから渡す | [`guards/download.py`](guards/download.py) |
 | パスワードを見せずに使うCLI | AIにも画面にも出さずに、作って、渡す（Mac） | [`passwords/`](passwords/secret.py) |
 
@@ -48,6 +49,8 @@ python3 toolbox/toolbox.py link             # 全部のチャットに「ここ�
     "PreToolUse": [
       { "matcher": "Bash|Read|Write|Edit|NotebookEdit", "hooks": [
         { "type": "command", "command": "python3 ~/one-chat-kit/guards/guard.py", "timeout": 10, "onFailure": "block" } ] },
+      { "matcher": "Write|Edit|NotebookEdit", "hooks": [
+        { "type": "command", "command": "python3 ~/one-chat-kit/guards/keep.py hook", "timeout": 10, "onFailure": "block" } ] },
       { "matcher": "Bash", "hooks": [
         { "type": "command", "command": "python3 ~/one-chat-kit/guards/download.py hook", "timeout": 10, "onFailure": "block" } ] }
     ],
@@ -66,6 +69,8 @@ python3 toolbox/toolbox.py link             # 全部のチャットに「ここ�
 **一度、最後まで成功させる。** 見返せる成功が1つあれば、次からは「あれと同じ感じで」が通じます。逆に、成功がないうちは、どんなに検索できても近道はありません。
 
 **説明を読ませすぎない。** 便利だからと説明書を何枚もつなぐと、AIは作業の前に毎回それを全部読みます。答えはぼやけ、利用枠も早く減ります。渡すのは「どこを探せばいいか」だけ。中身は、必要になったときに探してもらいます。`toolbox.py weight` で、今の重さが分かります。
+
+**一度直したことは、二度と直さない形にする。** 長い仕事では、一つ直すと、前にできていたことが壊れます。見つけた失敗は `keep.py case` で確かめ方ごと残し、作業の終わりに `keep.py test` でまとめて確かめます。完成と認めたものは `keep.py finish` で登録すると、AIは書き換えられません。（`test` は、仕事のフォルダの `.keep.json` に書かれた命令を実行します。人からもらったフォルダでは、先に中身を見てください）
 
 **止める場所は、先に自分で決める。** AIが迷うたびに聞かれるのも、AI任せで止まる・止まらないが決まるのも、私には合いませんでした。触らせない場所を自分で決めて、あとは任せています。
 
