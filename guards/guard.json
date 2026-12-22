@@ -1,0 +1,4 @@
+{
+  "blocked_folders": ["~/.ssh", "~/Documents/Private"],
+  "also_block": []
+}

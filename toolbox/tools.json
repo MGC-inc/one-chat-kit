@@ -1,0 +1,26 @@
+[
+  {
+    "name": "recall",
+    "what": "過去の会話を検索する",
+    "when": "前にした仕事、前に決めたこと、うまくいったときのやり方を確かめたいとき",
+    "run": "python3 {kit}/recall/recall.py search \"<言葉>\""
+  },
+  {
+    "name": "expert",
+    "what": "専門の担当AIを作って呼び出す",
+    "when": "同じ種類の仕事を何度も頼むとき、別の目で確かめてほしいとき",
+    "run": "python3 {kit}/experts/expert.py list"
+  },
+  {
+    "name": "secret",
+    "what": "パスワードを、AIにも画面にも見せずに作って使う（Mac）",
+    "when": "ログインや鍵が必要なCLIを動かすとき",
+    "run": "python3 {kit}/passwords/secret.py --help"
+  },
+  {
+    "name": "download",
+    "what": "GitHubのファイルを、ウイルス検査をしてから受け取る",
+    "when": "GitHubから何かを取り込むとき",
+    "run": "python3 {kit}/guards/download.py get <アドレス> <置き場所>"
+  }
+]
