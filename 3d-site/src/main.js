@@ -194,7 +194,7 @@ class Machine {
 
 // ---------- page ----------
 const all = machines.map(m => new Machine(m, document.getElementById(m.id)));
-const mouse = new THREE.Vector2(), links = [...document.querySelectorAll('nav a')];
+const mouse = new THREE.Vector2(), links = [...document.querySelectorAll('nav a')], intro = document.querySelector('.intro');
 addEventListener('pointermove', e => { if (e.pointerType === 'mouse') mouse.set(e.clientX / innerWidth * 2 - 1, e.clientY / innerHeight * 2 - 1); }, { passive: true });
 function resize() { phone = innerWidth < 820; renderer.setPixelRatio(Math.min(devicePixelRatio, phone ? 1.75 : 2)); renderer.setSize(document.documentElement.clientWidth, innerHeight, false); }
 addEventListener('resize', resize); resize();
@@ -204,6 +204,7 @@ function loop(now) {
   const rolled = clamp(scrollY - was, -60, 60); was = scrollY;
   renderer.setScissor(0, 0, innerWidth, innerHeight); renderer.clear();
   for (const m of all) m.frame(dt, mouse, rolled);
+  if (intro) intro.style.opacity = phone ? clamp(1 - scrollY / (innerHeight * 0.1), 0, 1) : 1;   // on a phone the opening text is gone before it reaches the machine
   const main = all.filter(m => m.seen).sort((a, b) => Math.abs(a.top) - Math.abs(b.top))[0] ?? null;
   if (main !== here) { here = main; links.forEach(a => { const on = main && a.hash === `#${main.spec.id}`; a.toggleAttribute('aria-current', !!on); if (on) a.parentElement.scrollTo({ left: a.offsetLeft - a.parentElement.clientWidth / 2 + a.offsetWidth / 2, behavior: 'smooth' }); }); }
 }

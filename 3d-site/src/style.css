@@ -24,8 +24,8 @@ nav a[aria-current] { color: var(--ink); border-color: var(--mark); font-weight:
 .panel:active { cursor: grabbing; }
 .text { position: absolute; left: var(--gutter); top: 60px; bottom: 90px; width: min(31vw, 460px); display: grid; align-items: center; z-index: 2; }
 .flip .text { left: auto; right: var(--gutter); }
-.beat { grid-area: 1 / 1; opacity: 0; transform: translateY(18px); visibility: hidden; transition: opacity 0.350s, transform 0.350s, visibility 0s 0.350s; }
-.beat.on { opacity: 1; transform: none; visibility: visible; transition-delay: 0.120s, 0.120s, 0s; }
+.beat { grid-area: 1 / 1; opacity: 0; transform: translateY(18px); visibility: hidden; transition: opacity 0.160s, transform 0.160s, visibility 0s 0.160s; }
+.beat.on { opacity: 1; transform: none; visibility: visible; transition: opacity 0.320s 0.170s, transform 0.320s 0.170s; }
 .beat > * + * { margin-top: 18px; }
 .trade { font-weight: 700; color: var(--mark); }
 .trade + h2 { margin-top: 4px; }
