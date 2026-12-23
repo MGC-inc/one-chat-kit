@@ -21,7 +21,14 @@ if (command === 'add' && skills.includes(name)) {
   }
   console.log('新しいチャットを開いて、普通の言葉で頼むと使われます。例:「Redditで、MacのローカルAIを速くする方法を調べて」');
 } else if (command === 'list') {
-  for (const skill of skills) console.log(`${skill}\n  ${about(skill)}\n  入れる: npx github:MGC-inc/one-chat-kit add ${skill}\n`);
+  // the tools, from the table in the README, which npm always brings along
+  const readme = fs.readFileSync(path.join(from, '..', 'README.md'), 'utf8');
+  const tools = [...readme.matchAll(/^\| ([^|]*CLI[^|]*) \| ([^|]+) \| \[`([^`]+)`\]/gm)];
+  console.log('CLI（AIが使う小さなプログラム）\n');
+  for (const [, tool, what, where] of tools) console.log(`・${tool}（${where}）\n  ${what}`);
+  console.log(`\n使うには、Claude Code か Codex にこう頼みます。\n  https://github.com/MGC-inc/one-chat-kit を読んで、「${tools[1][1]}」を使えるようにして。何を変えるかを先に説明して。\n`);
+  console.log('スキル（AIに渡す手順書。1行で入ります）\n');
+  for (const skill of skills) console.log(`・${skill}\n  ${about(skill)}\n  入れる: npx github:MGC-inc/one-chat-kit add ${skill}`);
 } else {
   console.error(`使えるのは: list / add <${skills.join(' | ')}> [--force]`);
   process.exit(2);
