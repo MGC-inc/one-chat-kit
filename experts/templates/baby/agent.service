@@ -1,0 +1,19 @@
+# systemd unit for a standalone agent. Install to /etc/systemd/system/<slug>.service,
+# then: systemctl daemon-reload && systemctl start <slug>.service
+#
+# Claim the home first, as the same user and from the same path this unit uses:
+#     sudo -u agent python3 /srv/agents/<slug>/bin/home.py --claim
+[Unit]
+Description=Standalone agent
+After=network-online.target
+
+[Service]
+Type=oneshot
+User=agent
+WorkingDirectory=/srv/agents/<slug>
+EnvironmentFile=/srv/agents/<slug>/.env
+ExecStart=/usr/bin/python3 bin/run.py --stdin
+StandardInput=file:/srv/agents/<slug>/prompt.txt
+
+[Install]
+WantedBy=multi-user.target

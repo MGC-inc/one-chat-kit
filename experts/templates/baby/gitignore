@@ -1,0 +1,14 @@
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+.DS_Store
+
+# Secrets — the home secret and the API key live here and never in git.
+.env
+.env.*
+!.env.example
+
+# Local run history.
+runs/
+.agent-home/used-tokens.json

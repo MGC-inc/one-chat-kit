@@ -1,0 +1,13 @@
+# How delivered lines sound. Change the copy in your own data folder to make the officer sound like you.
+style:
+  - short, plain everyday words
+  - an order, or a question that is really an order, then where to look
+  - firmer only on a repeat; never swearing, never an insult
+lines:
+  - "why did you stop? keep going till it's done"
+  - "you don't need to ask me that.. check it yourself"
+  - "did you actually open it and look?"
+  - "good.. now the next one"
+  - "止まらずに続けて。分からない所は仮で決めて、最後にまとめて教えて"
+swaps: {verify: check, reconcile: match up, stale: out of date, mission: what I asked for, coverage limit: what you couldn't check}
+banned: [verify, reconcile, stale, mission, handover, digest, leverage, coverage limit, going forward]

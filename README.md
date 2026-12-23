@@ -1,6 +1,6 @@
 # one-chat-kit
 
-**1つのチャットに一言頼めば、AIが前のやり方を自分で調べて、続きをやってくれる。** そのために私が使っているCLIを、小さく作り直したものです。
+**1つのチャットに一言頼めば、AIが前のやり方を自分で調べて、続きをやってくれる。** そのために私が毎日使っているCLIです。私や仕事の名前、鍵、自分のサーバーにしかつながらない所だけを抜いて、できることはそのまま残しました。
 
 CLIは、AIが文字で呼び出す小さなプログラムのこと。あなたが覚える必要はありません。AIが使います。
 
@@ -13,19 +13,19 @@ CLIは、AIが文字で呼び出す小さなプログラムのこと。あなた
 | CLI | すること | 場所 |
 |---|---|---|
 | はじめてのCLI | スクリプト、CLI、MCPを、同じ小さな仕事で見くらべる。CLAUDE.md の重ね方も | [`first-cli/`](first-cli/README.md) |
-| 過去の会話を検索するCLI | Claude と Codex の会話から、前のやり方や決めたことを探す | [`recall/`](recall/recall.py) |
-| 専門の担当AIを作るCLI | 説明書1枚で担当AIを作り、いつものチャットから呼び出す | [`experts/`](experts/expert.py) |
-| CLIの一覧を全部のチャットにつなぐCLI | 一覧は1か所。AIは必要なときだけ探す。説明の重さも量れる | [`toolbox/`](toolbox/toolbox.py) |
-| 見守りCLI | AIが途中で止まったり、それたりしたら、別のAIが一言かける | [`watcher/`](watcher/watcher.py) |
+| 過去の会話を検索するCLI | Claude と Codex の会話から、前のやり方や決めたことを探す。質問すれば、出どころつきで答える | [`recall/`](recall/README.md) |
+| 専門の担当AIを作るCLI | 説明書1枚から担当AIを作れる。資料を読ませ、直されたことを覚えさせ、お客様ごとに分けられる | [`experts/`](experts/README.md) |
+| CLIの一覧を全部のチャットにつなぐCLI | 一覧は1か所。頼みごとに合うCLIや担当AIを、その場でAIに知らせる。毎回読ませている説明の長さも測れる | [`toolbox/`](toolbox/README.md) |
+| 見守りCLI | AIが途中で止まったり、それたりしたら、別のAIが一言かける。`/nudge` で、そのチャット専属の見守り役も付けられる | [`watcher/`](watcher/README.md) |
 | 止める場所を自分で決めるCLI | パソコンを丸ごと消すような命令と、触らせないフォルダを止める | [`guards/guard.py`](guards/guard.py) |
 | 前にできたことを壊させないCLI | 見つけた失敗を毎回確かめる（回帰テスト）。完成と認めたファイルは、AIに書き換えさせない | [`guards/keep.py`](guards/keep.py) |
 | AIに仕事を一束ずつ渡すCLI | 何百件、何千件の仕分けを、一つのAIに続けてやってもらう。順番と決まりはCLIが持つ。架空のパン屋の例つき | [`leash/`](leash/README.md) |
 | 修復係のCLI | 不具合や頼みごとをきっかけに、AIが直し、プログラムが確かめ、返事の下書きまで用意する。架空のパン屋の例つき | [`repair/`](repair/README.md) |
 | 検査してから受け取るCLI | GitHubのファイルを、ウイルス検査に通してから渡す | [`guards/download.py`](guards/download.py) |
-| パスワードを見せずに使うCLI | AIにも画面にも出さずに、作って、渡す（Mac） | [`passwords/`](passwords/secret.py) |
-| メッシュのCLI | 自分のパソコンどうしをつなぎ、画面のないMac miniなどに24時間の仕事を任せる | [`mesh/`](mesh/mesh.py) |
+| パスワードを見せずに使うCLI | AIにも画面にも出さずに、作って、渡す（Mac） | [`passwords/`](passwords/README.md) |
+| メッシュのCLI | 自分のパソコンどうしをつなぎ、画面のないMac miniなどに24時間の仕事を任せる | [`mesh/`](mesh/README.md) |
 
-それぞれ1つのファイルで、100行前後。ほかに入れるものはほとんどありません（Python 3.9以上。検査には ClamAV）。
+中身は長めですが、読むのも動かすのもAIです。どれも、フォルダの中の `README.md` に頼み方と命令の一覧があります。ほかに入れるものはほとんどありません（Python 3.9以上。検査には ClamAV）。
 
 ## 始め方
 
@@ -122,20 +122,20 @@ python3 mesh/mesh.py always backup "python3 ~/backup.py" --every 900   # 15分�
 - ウイルス検査で見つかるのは、すでに知られているものだけです。
 - **だから、先にバックアップ。** 消えて困るものが1か所にしかないなら、まずそこからです。
 
-私が普段使っているのは、もっと多くの命令を見分ける [destructive_command_guard](https://github.com/Dicklesworthstone/destructive_command_guard)（別の方が作って公開しているもの）です。ここの `guard.py` は、仕組みが読んで分かるように小さく作った見本です。
+私が普段使っているのは、もっと多くの命令を見分ける [destructive_command_guard](https://github.com/Dicklesworthstone/destructive_command_guard)（別の方が作って公開しているもの）です。人の作ったものなので、ここには写さず、つなぎ方だけを [`guards/README.md`](guards/README.md) に書きました。ここの `guard.py` は、それを入れない人のための小さなガードです。
 
 ## 会話の記録と個人情報
 
-- `recall` の索引は、自分のパソコンの中（`~/.local/share/one-chat-kit`）だけに置きます。どこにも送りません。
+- `recall` の索引は、自分のパソコンの中（`~/.local/share/one-chat-kit`）だけに置きます。探すだけなら、どこにも送りません。`recall.py ask` で質問したときだけ、見つけた会話の抜き書きを、あなたがログインしている Claude か Codex に渡します。
 - 鍵らしい文字は索引に入れる前に伏せますが、完全ではありません。鍵は会話に貼らず、`secret.py` を使ってください。
 - Claude Code は、古い会話を標準では30日で消します。長く残すには、設定の `cleanupPeriodDays` を増やします。
 - 会話の記録の形は公式に約束されたものではなく、版によって変わることがあります。
-- `watcher` は、最後の依頼と返事を Claude に送って判断します。普段の Claude と同じ送り先で、その分の利用枠を使います。
+- `watcher` は、会話を Claude か Codex に送って判断します。軽い見守りは最後の依頼と返事だけ、`/nudge` の見守り役はその会話の全体です。普段と同じ送り先で、その分の利用枠を使います。
 
 ## 確かめ方
 
 ```bash
-python3 -m unittest tests.test_kit
+python3 -m unittest discover tests
 ```
 
 ## あなたのやり方も教えてください
@@ -144,4 +144,4 @@ python3 -m unittest tests.test_kit
 
 ---
 
-**In English:** small, readable versions of the command-line tools behind a "one chat does everything" setup for Claude Code and Codex: search past conversations, one-page expert agents, a shared tool list that stays out of your context until needed, a watcher that nudges the agent when it stops early, guards you configure yourself, scanned GitHub downloads, passwords the AI never sees, a small WireGuard mesh for a headless Mac mini, and a skill that reads Reddit (`npx github:MGC-inc/one-chat-kit add reddit-search`). Comments are in Japanese. MIT license.
+**In English:** the command-line tools we use every day behind a "one chat does everything" setup for Claude Code and Codex, with only names, keys and private servers taken out: search and ask past conversations, expert agents that keep references and lessons, a shared tool list that stays out of your context until needed, a watcher that nudges the agent when it stops early, guards you configure yourself, scanned GitHub downloads, passwords the AI never sees, a small WireGuard mesh for a headless Mac mini, and a skill that reads Reddit (`npx github:MGC-inc/one-chat-kit add reddit-search`). Comments are in Japanese. MIT license.

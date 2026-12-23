@@ -1,10 +1,19 @@
 #!/usr/bin/env python3
 """watcher: 作業がそれたり、途中で止まったりしたら声をかける見守りCLI
 
-Claude Code が手を止めるたびに呼ばれる（Stop フック）。頼まれたことと最後の返事だけを別の軽いAIに見せて、
-まだ自分でできることが残っていれば、一言かけて続けさせる。人にしか決められないことなら、そのまま止まらせる。
+使い方は2つあります。
 
-声をかけるのは、1回の依頼につき3回まで。見守り役の一言は、人の許可の代わりにはならない。
+1) 軽い見守り（Stop フック）。引数なしで呼ばれる
+   Claude Code が手を止めるたびに呼ばれ、頼まれたことと最後の返事だけを別の軽いAIに見せて、
+   まだ自分でできることが残っていれば、一言かけて続けさせる。人にしか決められないことなら、そのまま止まらせる。
+   声をかけるのは、1回の依頼につき3回まで。見守り役の一言は、人の許可の代わりにはならない。
+
+2) 専属の見守り役（ナッジ先輩）。チャットで /nudge と打つと、そのチャットにだけ付く
+   watcher.py install                    /nudge などの合図を Claude Code と Codex に入れる
+   watcher.py attach nudge               このチャットに付ける（/nudge から呼ばれる）
+   watcher.py tell nudge "質問"          見守り役に聞く
+   watcher.py pause|play|detach nudge    黙らせる・再開する・外す
+   watcher.py --help                     すべてのコマンド
 """
 import json
 import os
@@ -67,11 +76,23 @@ def ask(request, answer):
     return say.strip()[:400] if isinstance(say, str) and say.strip() else None
 
 
+def has_officer(session):
+    """専属の見守り役が付いて動いているチャットか。付いていれば、軽い見守りは黙る（二重に声をかけない）"""
+    try:
+        state = json.loads((DATA / "attach" / "nudge" / f"claude-{session}.json").read_text())
+        os.kill(int(state["pid"]), 0)
+        return not state.get("detached_reason")
+    except (OSError, ValueError, KeyError, TypeError):
+        return False
+
+
 def watch(event, ask=ask):
     """声をかけるなら、その言葉"""
     session = re.sub(r"[^A-Za-z0-9-]", "", str(event.get("session_id", "")))
     answer = event.get("last_assistant_message") or ""
     if not session or not answer or event.get("background_tasks"):   # 裏で動いている作業を待っているだけなら、そのまま
+        return None
+    if has_officer(session):
         return None
     DATA.mkdir(parents=True, exist_ok=True)
     counter = DATA / session
@@ -81,7 +102,22 @@ def watch(event, ask=ask):
     return say
 
 
+def officer(argv):
+    """専属の見守り役のコマンド"""
+    here = Path(__file__).resolve().parent
+    sys.path[:0] = [str(here), str(here.parent / "experts")]
+    try:
+        from watchlib.commands import main
+    except ImportError as error:
+        if "fcntl" in str(error):
+            raise SystemExit("専属の見守り役は Mac と Linux で動きます。Windows では WSL の中で使ってください。")
+        raise
+    return main(argv)
+
+
 if __name__ == "__main__":
+    if len(sys.argv) > 1:
+        sys.exit(officer(sys.argv[1:]))
     if os.environ.get("ONE_CHAT_WATCHING"):   # 見守り役のAI自身が止まったときに、また見守りを呼ばない
         sys.exit(0)
     try:

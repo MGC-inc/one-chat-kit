@@ -1,7 +1,7 @@
 {
   "name": "one-chat-kit",
-  "version": "1.4.0",
-  "description": "AIと働くために使っているCLIとスキルの、小さな公開版",
+  "version": "2.0.0",
+  "description": "AIと働くために使っているCLIとスキル。個人情報だけを抜いた公開版",
   "type": "module",
   "bin": { "one-chat-kit": "bin/kit.mjs" },
   "engines": { "node": ">=22" },

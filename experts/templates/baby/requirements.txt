@@ -1,0 +1,3 @@
+# The whole dependency surface of a standalone agent: talk to Claude, read its own manifest.
+anthropic>=0.69
+PyYAML>=6.0
