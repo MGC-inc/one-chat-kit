@@ -1,0 +1,15 @@
+{
+ "title": "人が見て分かるサービス名",
+ "repo": "~/work/example",
+ "deploy": "scripts/deploy.sh",
+ "live": true,
+ "fallbacks": ["AIの残高切れ: もう一つの会社のAIに切り替える。設定は src/ai.js の PROVIDERS"],
+ "ai": "claude",
+ "rules": ["ページの見た目は変えない"],
+ "allow": ["Bash(npm test)"],
+ "checks": [
+  {"name": "サイト", "url": "https://example.com/", "contains": "ようこそ", "every_min": 5},
+  {"name": "データ", "url": "https://example.com/api/stats", "json": {"total": 100, "ok": true}, "every_min": 30},
+  {"name": "実際の操作", "run": "node scripts/click-test.mjs", "at": ["08:00", "18:00"], "timeout": 300}
+ ]
+}

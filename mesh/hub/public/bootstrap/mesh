@@ -1,0 +1,1867 @@
+#!/usr/bin/env python3
+"""mesh — 自分だけの網（WireGuard）の機械と、つないでよい向きを管理する。
+
+  mesh status               devices + who's online
+  mesh devices              full roster + the link ACL (admin)
+  mesh enroll <name>        mint a new device's keys/config to install on it (admin)
+      [--linux] [--wg-port N] [--no-upnp]
+  mesh windows <name>       serve a one-time Windows installer (tunnel+SSH+power+claude+watchdog) (admin)
+  mesh invite <name>        mint a one-time macOS bootstrap command (admin)
+      [--basic|--unintrusive] [--full|--intrusive] [--operator-user USER] [--sudo-nopasswd]
+      [--wg-port N] [--no-upnp]
+  mesh repair <device>      ask an online daemon to enable SSH / change WG port
+      [--wg-port N] [--upnp|--no-upnp] [--no-ssh] [--restart]
+  mesh update <device|all>  force daemon(s) to fetch/apply bootstrap updates
+      [--no-wait] [--restart]
+  mesh remove <device>      take a device out of the mesh; its key stops working at once (admin)
+  mesh allow update|remote-admin on|off
+                            on THIS machine: accept new versions from the hub / let the hub make users and run projects (both off)
+  mesh forget <device>      remove this Mac's pinned key for a device
+  mesh link <src> <dst>     allow src -> dst  (one-way)            (admin)
+  mesh unlink <src> <dst>   remove that link                       (admin)
+  mesh profile [device]     check/record whether operator users exist
+  mesh deploy-user <device> [--user USER] [--sudo-nopasswd]
+                            ask the root mesh daemon to install/repair an operator user
+  mesh project status [name] generic project registry, node roles, active owner, lease
+  mesh project register <manifest.json> [--node NODE:ROLE] [--active NODE]
+                            register a project manifest with mesh
+  mesh project deploy <name> <node|all> [--execute] [--no-wait]
+                            deploy a registered project to one or more nodes
+  mesh project promote <name> <node> [--force]
+                            move active ownership to another node and reset the lease
+  mesh project lease-acquire <name> [--ttl SECONDS]
+                            acquire/renew this node's active lease for a workload
+  mesh project report <name> <json-state>
+                            report project sync/runtime state from this node
+  mesh project events <name> [--after SEQ]
+                            show incremental state events for a project
+  mesh project sync <name> <checkpoint> [--from NODE] [--to NODE|all] [--after SEQ] [--no-wait]
+                            run a registered project sync checkpoint
+  mesh project sync-status <name> <checkpoint> [--after SEQ]
+                            show packets and per-node delivery status for a checkpoint
+  mesh project sync-due [name] [--execute]
+                            run registered interval-based sync checkpoints that are due
+  mesh project sync-runs [name] [checkpoint]
+                            show recorded sync checkpoint runs
+  mesh send <path> <device>[:dest]
+                            send a file; folders are zipped first by default
+      [--rsync] [--archive] [--name NAME]
+  mesh fetch <device>:<path> [dest]
+                            fetch a remote file/folder with rsync (scp fallback)
+  mesh server-commands      interactive menu: pick a machine, see its hardware
+      [--hardware|--list]
+  mesh connect <device>     bring the link to <device> up
+  mesh ssh [user@]<device> [..] connect if needed, then ssh in
+  mesh remote <device> "<request>"
+                            operate through the existing Claude Remote Control session
+  mesh desktop <device> install|windows|inspect|screenshot|invoke|close|key|click [options]
+                            native Windows desktop control through the existing SSH connection
+"""
+import base64, datetime as dt, json, os, platform, re, shlex, shutil, sys, subprocess, tempfile, time, urllib.parse, urllib.request
+
+CONF = json.load(open(os.path.expanduser("~/.wg-mesh/agent.json")))
+BROKER = CONF["broker_url"].rstrip("/"); TOKEN = CONF["broker_token"]; MY_ID = CONF["id"]
+PUBLIC_BROKER = os.environ.get("MESH_PUBLIC_BROKER", CONF.get("public_broker_url", BROKER)).rstrip("/")
+try: ADMIN = open(os.path.expanduser("~/.wg-mesh/admin-token")).read().strip()
+except Exception: ADMIN = ""
+K = {"g": "\033[32m", "r": "\033[31m", "y": "\033[33m", "d": "\033[2m", "x": "\033[0m", "b": "\033[1m"}
+def c(k, s): return f"{K[k]}{s}{K['x']}"
+
+def safe_url(url):
+    """https, or plain http that never leaves this machine or the encrypted mesh."""
+    u = urllib.parse.urlparse(url); host = u.hostname or ""
+    return u.scheme == "https" or (u.scheme == "http" and (host in ("127.0.0.1", "localhost", "::1") or
+        re.fullmatch(re.escape(_net_prefix()) + r"\.\d{1,3}", host) is not None))
+
+def http(method, path, body=None, admin=False, broker=None):
+    tok = ADMIN if admin else TOKEN
+    if admin and not tok: return {"error": "no admin token on this machine (~/.wg-mesh/admin-token)"}
+    data = json.dumps(body).encode() if body is not None else None
+    base = (broker or BROKER).rstrip("/")
+    if not safe_url(base): return {"error": f"hub address must be https: {base}"}
+    req = urllib.request.Request(f"{base}{path}", data=data, method=method,
+        headers={"Content-Type": "application/json", "User-Agent": "mesh-cli", "Authorization": f"Bearer {tok}"})
+    try:
+        with urllib.request.urlopen(req, timeout=12) as r: return json.loads(r.read().decode())
+    except urllib.error.HTTPError as e:
+        try: return json.loads(e.read().decode())
+        except Exception: return {"error": f"HTTP {e.code}"}
+    except Exception as e: return {"error": str(e)}
+
+def ping(ip):
+    for _cfg in (CONF.get("static_devices") or {}).values():
+        if _cfg.get("ip") == ip:   # agentless device (Windows drops ICMP): judge by TCP connect
+            import socket
+            try:
+                with socket.create_connection((ip, int(_cfg.get("port", 22))), timeout=2): return True
+            except OSError: return False
+    wait = ["-W", "2"] if platform.system() == "Linux" else ["-W", "2000"]
+    try:
+        return subprocess.run(["ping", "-c", "1", *wait, ip], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=5).returncode == 0
+    except subprocess.TimeoutExpired:
+        return False
+def wg_priv(): return subprocess.check_output(["wg", "genkey"], env={"PATH": "/opt/homebrew/bin:/usr/bin:/bin"}).decode().strip()
+def wg_pub(priv): return subprocess.run(["wg", "pubkey"], input=priv.encode(), capture_output=True, env={"PATH": "/opt/homebrew/bin:/usr/bin:/bin"}).stdout.decode().strip()
+def operator_user(): return os.environ.get("MESH_OPERATOR_USER") or CONF.get("operator_user") or os.environ.get("USER", "")
+
+def pins_path():
+    return os.path.expanduser(CONF.get("pins_path", "~/.wg-mesh/peer-pins.json"))
+
+def forget_pin(dev):
+    path = pins_path()
+    try:
+        pins = json.load(open(path))
+    except Exception:
+        return False
+    if dev not in pins:
+        return False
+    pins.pop(dev, None)
+    tmp = f"{path}.new"
+    with open(tmp, "w") as f:
+        json.dump(pins, f)
+        f.write("\n")
+    os.replace(tmp, path)
+    return True
+
+def warn_duplicate_endpoints(devices):
+    groups = {}
+    for d in devices:
+        ep = d.get("endpoint")
+        if ep and d.get("online"):
+            groups.setdefault(ep, []).append(d.get("id"))
+    for ep, ids in sorted(groups.items()):
+        if len(ids) > 1:
+            print(c("y", f"  warning: shared endpoint {ep} -> {', '.join(ids)}; same-LAN devices need unique WireGuard ports"))
+
+def _admin_devices():
+    r = http("GET", "/api/admin/devices", admin=True)
+    return r if not r.get("error") else {"devices": [], "links": [], "error": r.get("error")}
+
+def _device(dev):
+    for d in _admin_devices().get("devices", []):
+        if d.get("id") == dev:
+            return d
+    return None
+
+def _sig(d):
+    return d.get("signal") if isinstance(d.get("signal"), dict) else {}
+
+def _actual_host(d):
+    sig = _sig(d)
+    return (sig.get("actual") or {}).get("host") or (sig.get("claimed_by") or {}).get("host") or ""
+
+def _actual_user(d):
+    sig = _sig(d)
+    return (sig.get("actual") or {}).get("user") or (sig.get("claimed_by") or {}).get("user") or ""
+
+def _profile(d, user=None):
+    return (_sig(d).get("profiles") or {}).get(user or operator_user()) or {}
+
+def _profile_tag(d, user=None):
+    user = user or operator_user()
+    p = _profile(d, user)
+    if p.get("exists") and p.get("sudo_nopasswd"):
+        return c("g", f"{user}:sudo")
+    if p.get("exists"):
+        return c("y", f"{user}:no-sudo")
+    if p:
+        return c("r", f"{user}:missing")
+    claimed = _actual_user(d)
+    if claimed == user:
+        return c("y", f"{user}:unverified")
+    return c("r", f"{user}:missing?")
+
+def _post_signal(dev, signal):
+    return http("POST", "/api/admin/signal", {"id": dev, "signal": signal}, admin=True)
+
+def _refresh_device(dev):
+    return _device(dev) or {}
+
+def _static_up(dev_id, ip):
+    """Devices with no mesh agent (e.g. a Windows PC) never heartbeat to the broker, so 'online' is judged
+    by a TCP connect to their SSH port over the mesh. None = not a static device."""
+    cfg = (CONF.get("static_devices") or {}).get(dev_id)
+    if cfg is None or not ip: return None
+    import socket
+    for host in (ip, cfg.get("ip6")):   # ip6: IPv6 mesh address, for a PC whose VPN owns IPv4 routing
+        if not host: continue
+        try:
+            with socket.create_connection((host, int(cfg.get("port", 22))), timeout=2): return True
+        except OSError: pass
+    return False
+
+# Backup route for devices that can drop off the mesh. Shown next to every offline/unreachable device so the operator (and agents) see the fallback
+# instead of concluding "unreachable". Override or extend per node in agent.json: "fallback_hints": {"<device>": "text"}.
+def _fallback_hint(dev_id):
+    local = (CONF.get("ssh_local_ipv6") or {}).get(dev_id)
+    if local:
+        return f"Same-LAN IPv6 SSH available as a configured fallback: mesh ssh {dev_id}. Both computers must be on the same LAN."
+    relay = (CONF.get("ssh_relays") or {}).get(dev_id)
+    if relay:
+        return f"Backup SSH relay via {relay['jump_host']}:{relay['port']}: mesh ssh {dev_id}."
+    return ((CONF.get("fallback_hints") or {}).get(dev_id))
+
+def _pc_presence(dev_id):
+    """Read an explicitly configured presence probe; do not call retired workflows."""
+    import urllib.request, json as _json
+    cfg = (CONF.get("presence_probes") or {}).get(dev_id)
+    if not cfg: return None
+    if not os.path.exists(os.path.expanduser(cfg["token_file"])): return None   # nodes without the token stay quiet
+    try:
+        tok = open(os.path.expanduser(cfg["token_file"])).read().strip()
+        req = urllib.request.Request(cfg["url"], headers={cfg.get("header", "x-token"): tok})
+        with urllib.request.urlopen(req, timeout=8) as r: d = _json.loads(r.read().decode())
+        pc = d.get("pc") or {}
+        if not pc.get("at"): return "no check-in from this PC yet"
+        age = d.get("pc_age_minutes")
+        # Why the LAN-only mesh link cannot work: the PC dials the Mac at a home-LAN address. If the PC's public IP is not the Mac's public IP, they are on different networks.
+        try:
+            mine = next((x.get("endpoint") or "" for x in http("GET", "/api/status").get("devices", []) if x.get("id") == MY_ID), "").rsplit(":", 1)[0]
+        except Exception: mine = ""
+        if mine and pc.get("ip") and mine != pc.get("ip") and age is not None and age < 15:
+            return (f"ALIVE over the internet (check-in {age} min ago, IP {pc.get('ip')}, this Mac is {mine}). A different public IP can mean a VPN or a different LAN; it does not prove the cause.")
+        return (f"ALIVE over the internet: last checked in {age} min ago from {pc.get('ip','?')} (not via the mesh)" if age is not None and age < 15
+                else f"last heard from it {age} min ago (IP {pc.get('ip','?')}): PC power state unknown")
+    except Exception as e:
+        return f"presence check failed ({str(e)[:60]})"
+
+def _print_fallback(dev_id):
+    pres = _pc_presence(dev_id)
+    if pres: print(c("g" if pres.startswith("ALIVE") else "y", "      \u21b3 " + pres))
+    h = _fallback_hint(dev_id)
+    if h: print(c("y", "      \u21b3 " + h))
+
+def _verified_backup(dev_id):
+    """A failed direct path is not an offline PC. Verify configured SSH fallback."""
+    if not ((CONF.get("ssh_local_ipv6") or {}).get(dev_id) or
+            (CONF.get("ssh_relays") or {}).get(dev_id)):
+        return None
+    target, opts, route = _ssh_route(dev_id)
+    return route if route != "direct" and _ssh_probe(target, opts) else None
+
+
+def cmd_status(_):
+    st = http("GET", "/api/status")
+    if st.get("error"): print(c("r", "  " + st["error"])); return 2
+    for d in sorted(st.get("devices", []), key=lambda x: x["mesh_ip"] or ""):
+        up = ping(d["mesh_ip"]) if d["id"] != MY_ID and d["mesh_ip"] else None
+        tag = c("g", "● reachable") if up else (c("d", "self") if d["id"] == MY_ID else c("y", "unreachable"))
+        state = (d.get("presence") or {}).get("state")
+        sup = _static_up(d["id"], d["mesh_ip"])
+        if sup is not None:
+            onl = c("g", "online(ssh)") if sup else c("d", "offline")
+            tag = c("g", "● reachable") if sup else c("y", "unreachable")
+        elif state == "stale-heartbeat":
+            onl = c("y", "online(stale)")
+        else:
+            onl = c("g", "online") if d["online"] else c("d", "offline")
+        backup = _verified_backup(d["id"]) if sup is False else None
+        if backup:
+            onl = c("g", "online(backup)")
+            tag = c("g", "SSH " + backup) + c("y", " / direct IPv4 unavailable")
+        print(f"  {d['id']:16s} {d['mesh_ip']:12s} {onl:20s} {tag}")
+        if d["id"] != MY_ID and not (up or sup or backup):
+            _print_fallback(d["id"])
+    warn_duplicate_endpoints(st.get("devices", []))
+    return 0
+
+def cmd_devices(_):
+    r = http("GET", "/api/admin/devices", admin=True)
+    if r.get("error"): print(c("r", "  " + r["error"])); return 2
+    print(c("b", "  devices"));
+    for d in r["devices"]:
+        sig = d.get("signal") if isinstance(d.get("signal"), dict) else {}
+        who = _actual_user(d)
+        host = _actual_host(d)
+        pending = " pending" if str(d.get("pubkey", "")).startswith("pending:") else ""
+        details = []
+        if host: details.append(f"host={host}")
+        if who: details.append(f"user={who}")
+        actual = sig.get("actual") if isinstance(sig.get("actual"), dict) else {}
+        if actual.get("config_path"):
+            details.append(f"conf={actual.get('config_path')}")
+        if actual.get("health_level"):
+            details.append(
+                "health="
+                f"{actual.get('health_level')} "
+                f"disk:{actual.get('health_disk', '?')} "
+                f"mem:{actual.get('health_memory', '?')} "
+                f"load:{actual.get('health_load', '?')}"
+            )
+        details.append(f"profile={_profile_tag(d)}")
+        suffix = (" " + " ".join(details)) if details else pending
+        state = (d.get("presence") or {}).get("state")
+        onl = c("y", "online(stale)") if state == "stale-heartbeat" else (c("g","online") if d.get("online") else c("d","offline"))
+        direct = _static_up(d["id"], d.get("mesh_ip"))
+        if direct is not None:
+            backup = _verified_backup(d["id"]) if not direct else None
+            onl = c("g", "online(ssh)") if direct else (c("g", "online(backup)") if backup else c("d", "unreachable"))
+            if backup:
+                suffix += " SSH " + backup + " / direct IPv4 unavailable"
+        print(f"    {d['id']:16s} {d.get('mesh_ip',''):12s} {onl}{suffix}")
+    warn_duplicate_endpoints(r.get("devices", []))
+    print(c("b", "  links (src -> dst, one-way)"))
+    for l in r["links"]: print(f"    {l['src']} {c('y','->')} {l['dst']}")
+    return 0
+
+def _net_prefix(): return CONF.get("mesh_net", "10.77.1.0/24").rsplit(".", 1)[0]
+
+def next_ip(devices):
+    used = {int(d["mesh_ip"].split(".")[-1]) for d in devices if d.get("mesh_ip")}
+    n = 1
+    while n in used or n == 254: n += 1
+    return f"{_net_prefix()}.{n}"
+
+def _device_port(d):
+    sig = d.get("signal") if isinstance(d.get("signal"), dict) else {}
+    inv = sig.get("invite") if isinstance(sig.get("invite"), dict) else {}
+    ports = [sig.get("wg_port"), inv.get("wg_port")]
+    m = re.search(r":(\d+)$", str(d.get("endpoint") or ""))
+    if m:
+        ports.append(m.group(1))
+    for value in ports:
+        try:
+            port = int(value)
+            if 1024 <= port <= 65535:
+                return port
+        except Exception:
+            pass
+    return 0
+
+def next_port(devices):
+    used = {_device_port(d) for d in devices}
+    p = 51820
+    while p in used:
+        p += 1
+    return p
+
+def cmd_enroll(a):
+    if not a: print("usage: mesh enroll <name> [--linux] [--wg-port N] [--no-upnp]"); return 2
+    name = a[0]
+    if name.startswith("-"): print(c("r", f"  bad device name {name!r} (looks like a flag)")); return 2
+    st = http("GET", "/api/status")
+    ip = next_ip(st.get("devices", []))
+    port = next_port(st.get("devices", []))
+    ensure_upnp = "--no-upnp" not in a
+    if "--wg-port" in a:
+        i = a.index("--wg-port")
+        try: port = int(a[i + 1])
+        except Exception:
+            print("usage: mesh enroll <name> [--wg-port N] [--no-upnp]")
+            return 2
+    priv = wg_priv(); pub = wg_pub(priv)
+    r = http("POST", "/api/admin/enroll", {
+        "id": name, "label": name, "pubkey": pub, "mesh_ip": ip, "wg_port": port,
+        "network": {"ensure_upnp": ensure_upnp, "upnp_interval": 900},
+    }, admin=True)
+    if r.get("error"): print(c("r", "  " + r["error"])); return 2
+    print(c("g", f"  enrolled {name} at {ip}"))
+    print(c("d", f"  wg_port: {port}" + (" ensure_upnp=true" if ensure_upnp else "")))
+    linux = "--linux" in a
+    # Nothing secret on the screen: an AI or a terminal log would keep it. The files go to a folder only you can read.
+    out = os.path.expanduser(f"~/.wg-mesh/enroll-{name}")
+    agent = {"id": name, "wg_port": port,
+             "wg_conf": "/etc/wireguard/wgmm.conf" if linux else f"/Users/<user>/.wg-mesh/wgmm.conf",
+             "my_wg_pubkey": pub, "broker_url": PUBLIC_BROKER, "broker_token": r.get("device_token", ""),
+             "ensure_upnp": ensure_upnp, "upnp_interval": 900, "interval": 15, "update_interval": 300,
+             "mesh_net": _net_prefix() + ".0/24"}
+    if linux: agent["pins_path"] = "/etc/wg-mesh/peer-pins.json"
+    os.makedirs(out, mode=0o700, exist_ok=True); os.chmod(out, 0o700)
+    for fname, text in (("priv.key", priv + "\n"), ("pub.key", pub + "\n"), ("agent.json", json.dumps(agent, indent=2) + "\n"),
+                        ("wgmm.conf", f"[Interface]\nPrivateKey = {priv}\nAddress = {ip}/24\nMTU = 1280\nListenPort = {port}\n")):
+        private_write(os.path.join(out, fname), text)
+    print(c("d", f"  its four files (with its secret key) are in {out}; copy them to the device, then delete that folder"))
+    if linux: print(c("d", "  Linux: put them in /etc/wg-mesh/ (mode 600), add wg-agent.py + install-linux.sh + uninstall.sh, run `sudo bash /etc/wg-mesh/install-linux.sh`, then pin its SSH host key in ~/.ssh/known_hosts under the mesh IP and set ssh_users in agent.json if not root-less."))
+    else: print(c("d", "  Mac: put them in ~/.wg-mesh/ and run `sudo bash ~/.wg-mesh/install.sh` (mesh invite does all of this for you)"))
+    print(c("y", f"\n  then authorize it:  mesh link {MY_ID} {name}   (and/or the reverse)"))
+    return 0
+
+def default_ssh_pubkey():
+    for p in ("~/.ssh/id_ed25519.pub", "~/.ssh/id_rsa.pub"):
+        try:
+            return open(os.path.expanduser(p)).read().strip()
+        except Exception:
+            pass
+    return ""
+
+def cmd_invite(a):
+    if not a:
+        print("usage: mesh invite <name> [--ttl-hours N] [--basic|--unintrusive|--full|--intrusive] [--operator-user USER] [--sudo-nopasswd] [--wg-port N] [--no-upnp]")
+        return 2
+    name = a[0]
+    if name.startswith("-"): print(c("r", f"  bad device name {name!r} (looks like a flag)")); return 2
+    ttl = 24
+    setup_mode = "basic"   # full makes a separate administrator account on the new Mac; only when asked
+    operator_user = CONF.get("operator_user") or ""
+    sudo_nopasswd = "--sudo-nopasswd" in a
+    wg_port = None
+    ensure_upnp = "--no-upnp" not in a
+    if "--ttl-hours" in a:
+        i = a.index("--ttl-hours")
+        try: ttl = int(a[i + 1])
+        except Exception:
+            print("usage: mesh invite <name> [--ttl-hours N] [--basic|--unintrusive|--full|--intrusive] [--operator-user USER] [--sudo-nopasswd] [--wg-port N] [--no-upnp]")
+            return 2
+    if "--full" in a or "--intrusive" in a:
+        setup_mode = "full"
+    if "--basic" in a or "--unintrusive" in a:
+        setup_mode = "basic"
+    if "--operator-user" in a:
+        i = a.index("--operator-user")
+        try: operator_user = a[i + 1]
+        except Exception:
+            print("usage: mesh invite <name> [--ttl-hours N] [--basic|--unintrusive|--full|--intrusive] [--operator-user USER] [--sudo-nopasswd] [--wg-port N] [--no-upnp]")
+            return 2
+    if "--wg-port" in a:
+        i = a.index("--wg-port")
+        try: wg_port = int(a[i + 1])
+        except Exception:
+            print("usage: mesh invite <name> [--ttl-hours N] [--basic|--unintrusive|--full|--intrusive] [--operator-user USER] [--sudo-nopasswd] [--wg-port N] [--no-upnp]")
+            return 2
+    if "--no-sudo-nopasswd" in a:
+        sudo_nopasswd = False
+    if setup_mode == "full" and not operator_user:
+        print(c("r", "  --full needs --operator-user USER")); return 2
+    body = {"id": name, "label": name, "ttl_hours": ttl, "ssh_pubkey": default_ssh_pubkey(),
+            "links": [{"src": MY_ID, "dst": name}],
+            "setup": {"mode": setup_mode, "operator_user": operator_user, "sudo_nopasswd": sudo_nopasswd},
+            "network": {"ensure_upnp": ensure_upnp, "upnp_interval": 900}}
+    if wg_port:
+        body["wg_port"] = wg_port
+    r = http("POST", "/api/admin/invite", body, admin=True, broker=PUBLIC_BROKER)
+    if r.get("error"): print(c("r", "  " + str(r["error"]))); return 2
+    invite = urllib.parse.quote(r.get("invite", ""), safe="")
+    dev = urllib.parse.quote(name, safe="")
+    cmd = f"curl -fsSL '{PUBLIC_BROKER}/i/{dev}/{invite}' | bash"
+    print(c("g", f"  invite ready for {name} at {r.get('mesh_ip')}"))
+    print(c("d", f"  setup: {setup_mode}" + (f" user={operator_user} sudo=NOPASSWD" if setup_mode == "full" and sudo_nopasswd else "")))
+    if r.get("wg_port"):
+        print(c("d", f"  wg_port: {r.get('wg_port')}"))
+    network = r.get("network") if isinstance(r.get("network"), dict) else {}
+    print(c("d", "  router mapping: " + ("enabled" if network.get("ensure_upnp", True) else "disabled")))
+    if forget_pin(name):
+        print(c("d", f"  cleared stale local key pin for {name}"))
+    print(c("d", f"  expires: {r.get('expires_at')}"))
+    print("\nSend this one command:\n")
+    print(cmd)
+    print(c("y", f"\nAfter they run it:  mesh connect {name} && mesh ssh {name}"))
+    return 0
+
+def private_write(path, text):
+    """Written new, readable only by this user from the first byte."""
+    tmp = f"{path}.{os.getpid()}.new"
+    with os.fdopen(os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "w") as f:
+        f.write(text)
+    os.replace(tmp, path)
+
+def cmd_remove(a):
+    if len(a) != 1 or a[0].startswith("-"): print("usage: mesh remove <device>"); return 2
+    if a[0] == MY_ID: print(c("r", "  this is the machine you are on; use uninstall.sh here instead")); return 2
+    if not _dev_ip(a[0]): print(c("r", "  unknown device")); return 2
+    r = http("POST", "/api/admin/enroll", {"id": a[0], "remove": True}, admin=True)
+    if r.get("error"): print(c("r", "  " + str(r["error"]))); return 2
+    forget_pin(a[0])
+    print(c("g", f"  {a[0]} is out: its key is refused by the hub, and the others drop it within a minute"))
+    print(c("d", "  on that machine itself: sudo bash ~/.wg-mesh/uninstall.sh   (Linux: /etc/wg-mesh/uninstall.sh)"))
+    return 0
+
+SWITCHES = {"update": "allow_update", "remote-admin": "allow_remote_admin"}
+
+def cmd_allow(a):
+    """Local on purpose: the hub has no way to turn these on."""
+    if len(a) != 2 or a[0] not in SWITCHES or a[1] not in ("on", "off"):
+        for name, key in SWITCHES.items(): print(f"  {name}: {'on' if CONF.get(key) is True else 'off'}")
+        print("usage: mesh allow update|remote-admin on|off"); return 2
+    path = os.path.expanduser("~/.wg-mesh/agent.json")
+    private_write(path, json.dumps({**json.load(open(path)), SWITCHES[a[0]]: a[1] == "on"}, indent=2) + "\n")
+    print(c("g", f"  {a[0]}: {a[1]} on this machine")); return 0
+
+def cmd_forget(a):
+    if not a: print("usage: mesh forget <device>"); return 2
+    if forget_pin(a[0]):
+        print(c("g", f"  forgot pinned key for {a[0]}"))
+    else:
+        print(c("d", f"  no pinned key for {a[0]}"))
+    return 0
+
+def cmd_repair(a):
+    if not a:
+        print("usage: mesh repair <device> [--wg-port N] [--upnp|--no-upnp] [--no-ssh] [--restart]")
+        return 2
+    dev = a[0]
+    signal = {"action": "repair"}
+    if "--wg-port" in a:
+        i = a.index("--wg-port")
+        try:
+            signal["wg_port"] = int(a[i + 1])
+        except Exception:
+            print("usage: mesh repair <device> [--wg-port N] [--upnp|--no-upnp] [--no-ssh] [--restart]")
+            return 2
+    if "--upnp" in a:
+        signal["ensure_upnp"] = True
+        signal["upnp_interval"] = 900
+    if "--no-upnp" in a:
+        signal["ensure_upnp"] = False
+    if "--no-ssh" not in a:
+        signal["ssh_pubkey"] = default_ssh_pubkey()
+    if "--restart" in a:
+        signal["restart"] = True
+    r = _post_signal(dev, signal)
+    if r.get("error"):
+        print(c("r", "  " + str(r["error"])))
+        return 2
+    print(c("g", f"  repair signal sent to {dev}"))
+    if signal.get("wg_port"):
+        print(c("d", f"  requested wg_port={signal['wg_port']}"))
+    if "ensure_upnp" in signal:
+        print(c("d", f"  requested ensure_upnp={str(signal['ensure_upnp']).lower()}"))
+    if signal.get("ssh_pubkey"):
+        print(c("d", "  requested SSH access check"))
+    if signal.get("restart"):
+        print(c("d", "  requested one-shot daemon restart"))
+    return 0
+
+def _report_matches(sig, kind, request_id):
+    report = sig.get("report") if isinstance(sig.get("report"), dict) else {}
+    data = report.get("data") if isinstance(report.get("data"), dict) else {}
+    if report.get("kind") == kind and str(data.get("request_id", "")) == request_id:
+        return data
+    reports = sig.get("reports") if isinstance(sig.get("reports"), dict) else {}
+    report = reports.get(str(request_id)) if isinstance(reports.get(str(request_id)), dict) else {}
+    data = report.get("data") if isinstance(report.get("data"), dict) else {}
+    if report.get("kind") == kind and str(data.get("request_id", "")) == request_id:
+        return data
+    return None
+
+def _all_target_devices(include_offline=False):
+    r = _admin_devices()
+    if r.get("error"):
+        return [], r.get("error")
+    targets = []
+    for d in r.get("devices", []):
+        if include_offline or d.get("online"):
+            targets.append(d.get("id"))
+    return targets, ""
+
+def cmd_update(a):
+    if not a:
+        print("usage: mesh update <device|all> [--no-wait] [--restart]"); return 2
+    target = a[0]
+    wait = "--no-wait" not in a
+    restart = "--restart" in a
+    if target == "all":
+        targets, err = _all_target_devices(include_offline=True)
+        if err:
+            print(c("r", "  " + err)); return 2
+        if not targets:
+            print(c("d", "  no peer devices to update")); return 0
+    else:
+        targets = [target]
+    request_id = str(int(time.time() * 1000))
+    sent = []
+    self_no_wait = set()
+    for dev in targets:
+        if not _dev_ip(dev):
+            print(c("r", f"  {dev}: unknown device"))
+            continue
+        r = _post_signal(dev, {"action": "update", "update": {"request_id": request_id, "restart": restart}})
+        if r.get("error"):
+            print(c("r", f"  {dev}: {r['error']}"))
+            continue
+        sent.append(dev)
+        dev_info = _device(dev) or {}
+        offline = not dev_info.get("online")
+        if target == "all" and dev == MY_ID:
+            self_no_wait.add(dev)
+            print(c("y", f"  update requested: {dev} (self, not waiting)"))
+        elif offline:
+            self_no_wait.add(dev)
+            print(c("y", f"  update queued: {dev} (offline, not waiting)"))
+        else:
+            print(c("y", f"  update requested: {dev}"))
+    if not sent:
+        return 1
+    if not wait:
+        return 0
+    pending = set(sent) - self_no_wait
+    deadline = time.time() + 150
+    while pending and time.time() < deadline:
+        time.sleep(3)
+        for dev in list(pending):
+            data = _report_matches(_sig(_refresh_device(dev)), "update", request_id)
+            if not data:
+                continue
+            pending.remove(dev)
+            if data.get("ok"):
+                updated = ",".join(data.get("updated") or []) or "none"
+                version = data.get("version") or "unknown"
+                print(c("g", f"  {dev}: updated={updated} version={version}"))
+            else:
+                print(c("r", f"  {dev}: update failed: {data.get('error', 'unknown error')}"))
+    for dev in sorted(pending):
+        print(c("r", f"  {dev}: timed out waiting for update report"))
+    return 0 if not pending else 1
+
+def _load_json_file(path):
+    with open(os.path.expanduser(path)) as f:
+        return json.load(f)
+
+def _project_name_from_manifest(manifest):
+    return str(manifest.get("name") or manifest.get("project") or "").strip()
+
+def _parse_project_nodes(args):
+    nodes = []
+    active = ""
+    cleaned = []
+    i = 0
+    while i < len(args):
+        if args[i] == "--node":
+            if i + 1 >= len(args):
+                raise ValueError("--node requires NODE:ROLE")
+            spec = args[i + 1]
+            node, _, role = spec.partition(":")
+            nodes.append({"node": node, "role": role or "standby"})
+            i += 2
+        elif args[i] == "--active":
+            if i + 1 >= len(args):
+                raise ValueError("--active requires NODE")
+            active = args[i + 1]
+            i += 2
+        else:
+            cleaned.append(args[i])
+            i += 1
+    return cleaned, nodes, active
+
+def _print_project(p):
+    lease = p.get("lease") if isinstance(p.get("lease"), dict) else {}
+    live = c("g", "live") if lease.get("live") else c("d", "none")
+    print(c("b", f"  {p.get('name')}"))
+    print(f"    active={p.get('active_node') or '(none)'} epoch={p.get('epoch')} lease={live}" + (f" holder={lease.get('holder')}" if lease.get("holder") else ""))
+    manifest = p.get("manifest") if isinstance(p.get("manifest"), dict) else {}
+    code = manifest.get("code") if isinstance(manifest.get("code"), dict) else {}
+    state = manifest.get("state") if isinstance(manifest.get("state"), dict) else {}
+    sync = manifest.get("sync") if isinstance(manifest.get("sync"), dict) else {}
+    if code.get("repo"):
+        print(f"    code={code.get('repo')} ref={code.get('ref', 'default')}")
+    print(f"    state={state.get('driver', 'none')} sync={sync.get('mode', 'none')}")
+    for n in p.get("nodes") or []:
+        st = n.get("state") if isinstance(n.get("state"), dict) else {}
+        detail = ""
+        if st:
+            bits = [f"{k}={st[k]}" for k in sorted(st) if k in ("health", "replication_lag_bytes", "lsn", "running")]
+            detail = " " + " ".join(bits) if bits else ""
+        print(f"    node {n.get('node'):16s} role={n.get('role')}{detail}")
+
+def _parse_iso_epoch(value):
+    text = str(value or "").strip()
+    if not text:
+        return 0
+    try:
+        parsed = dt.datetime.fromisoformat(text.replace("Z", "+00:00"))
+        if parsed.tzinfo is None:
+            parsed = parsed.replace(tzinfo=dt.timezone.utc)
+        return parsed.timestamp()
+    except Exception:
+        return 0
+
+def cmd_project(a):
+    if not a or a[0] in ("-h", "--help", "help"):
+        print("usage: mesh project status [name] | register <manifest.json> [--node NODE:ROLE] [--active NODE] | deploy <name> <node|all> [--execute] [--no-wait] | promote <name> <node> [--force] | lease-acquire <name> [--ttl SECONDS] | report <name> <json-state> | events <name> [--after SEQ] | sync <name> <checkpoint> [--from NODE] [--to NODE|all] [--after SEQ] [--no-wait] | sync-status <name> <checkpoint> [--after SEQ] | sync-due [name] [--execute] | sync-runs [name] [checkpoint]")
+        return 2 if not a else 0
+    sub = a[0]
+    rest = a[1:]
+    if sub == "status":
+        project = rest[0] if rest else ""
+        path = "/api/admin/projects" + (f"?project={urllib.parse.quote(project)}" if project else "")
+        r = http("GET", path, admin=True)
+        if r.get("error"):
+            print(c("r", "  " + str(r["error"]))); return 2
+        projects = r.get("projects") or []
+        if not projects:
+            print(c("d", "  no mesh projects registered")); return 0
+        for p in projects:
+            _print_project(p)
+        return 0
+    if sub == "register":
+        try:
+            cleaned, nodes, active = _parse_project_nodes(rest)
+        except ValueError as e:
+            print(c("r", f"  {e}")); return 2
+        if len(cleaned) != 1:
+            print("usage: mesh project register <manifest.json> [--node NODE:ROLE] [--active NODE]"); return 2
+        try:
+            manifest = _load_json_file(cleaned[0])
+        except Exception as e:
+            print(c("r", f"  cannot read manifest: {e}")); return 2
+        r = http("POST", "/api/admin/project/register", {"manifest": manifest, "nodes": nodes, "active_node": active}, admin=True)
+        if r.get("error"):
+            print(c("r", "  " + str(r["error"]))); return 2
+        print(c("g", f"  registered project {r['project']['name']}"))
+        _print_project(r["project"])
+        return 0
+    if sub == "deploy":
+        if len(rest) < 2:
+            print("usage: mesh project deploy <name> <node|all> [--execute] [--no-wait]"); return 2
+        project, target = rest[0], rest[1]
+        execute = "--execute" in rest
+        wait = "--no-wait" not in rest
+        if target == "all":
+            r = http("GET", f"/api/admin/projects?project={urllib.parse.quote(project)}", admin=True)
+            if r.get("error") or not r.get("projects"):
+                print(c("r", "  " + str(r.get("error") or "project not found"))); return 2
+            targets = [n.get("node") for n in (r["projects"][0].get("nodes") or []) if n.get("node")]
+        else:
+            targets = [target]
+        if not targets:
+            print(c("r", "  no target nodes for project")); return 2
+        request_id = str(int(time.time() * 1000))
+        sent = []
+        for dev in targets:
+            r = http("POST", "/api/admin/project/deploy-signal", {
+                "project": project, "node": dev, "request_id": request_id, "execute": execute,
+            }, admin=True)
+            if r.get("error"):
+                print(c("r", f"  {dev}: {r['error']}"))
+                continue
+            sent.append(dev)
+            print(c("y", f"  deploy requested: {project} -> {dev}" + (" execute=true" if execute else " execute=false")))
+        if not sent or not wait:
+            return 0 if sent else 1
+        pending = set(sent)
+        deadline = time.time() + 240
+        while pending and time.time() < deadline:
+            time.sleep(3)
+            for dev in list(pending):
+                data = _report_matches(_sig(_refresh_device(dev)), "project_deploy", request_id)
+                if not data:
+                    continue
+                pending.remove(dev)
+                if data.get("ok"):
+                    print(c("g", f"  {dev}: deployed path={data.get('path', '')} revision={data.get('revision', '')}"))
+                else:
+                    print(c("r", f"  {dev}: deploy failed: {data.get('error', 'unknown error')}"))
+        for dev in sorted(pending):
+            print(c("r", f"  {dev}: timed out waiting for project_deploy report"))
+        return 0 if not pending else 1
+    if sub == "promote":
+        if len(rest) < 2:
+            print("usage: mesh project promote <name> <node> [--force]"); return 2
+        r = http("POST", "/api/admin/project/promote", {"project": rest[0], "node": rest[1], "force": "--force" in rest}, admin=True)
+        if r.get("error"):
+            print(c("r", "  " + str(r["error"]))); return 2
+        print(c("g", f"  promoted {rest[0]} -> {rest[1]}"))
+        _print_project(r["project"])
+        return 0
+    if sub == "lease-acquire":
+        if not rest:
+            print("usage: mesh project lease-acquire <name> [--ttl SECONDS]"); return 2
+        ttl = 60
+        if "--ttl" in rest:
+            i = rest.index("--ttl")
+            try: ttl = int(rest[i + 1])
+            except Exception:
+                print("usage: mesh project lease-acquire <name> [--ttl SECONDS]"); return 2
+        r = http("POST", "/api/project/lease", {"id": MY_ID, "project": rest[0], "ttl_seconds": ttl})
+        if r.get("error"):
+            print(c("r", "  " + str(r["error"]))); return 1
+        lease = r.get("lease") or {}
+        print(json.dumps({"ok": True, "lease": lease}, separators=(",", ":")))
+        return 0
+    if sub == "report":
+        if len(rest) < 2:
+            print("usage: mesh project report <name> <json-state>"); return 2
+        try:
+            state = json.loads(rest[1])
+        except Exception as e:
+            print(c("r", f"  invalid json-state: {e}")); return 2
+        r = http("POST", "/api/project/report", {"id": MY_ID, "project": rest[0], "state": state})
+        if r.get("error"):
+            print(c("r", "  " + str(r["error"]))); return 1
+        print(c("g", f"  reported {rest[0]} from {MY_ID}"))
+        return 0
+    if sub == "events":
+        if not rest:
+            print("usage: mesh project events <name> [--after SEQ]"); return 2
+        after = 0
+        if "--after" in rest:
+            i = rest.index("--after")
+            try: after = int(rest[i + 1])
+            except Exception:
+                print("usage: mesh project events <name> [--after SEQ]"); return 2
+        r = http("GET", f"/api/project/events?project={urllib.parse.quote(rest[0])}&after={after}")
+        if r.get("error"):
+            print(c("r", "  " + str(r["error"]))); return 1
+        print(json.dumps(r.get("events") or [], indent=2))
+        return 0
+    if sub == "sync-status":
+        if len(rest) < 2:
+            print("usage: mesh project sync-status <name> <checkpoint> [--after SEQ]"); return 2
+        after = 0
+        if "--after" in rest:
+            i = rest.index("--after")
+            try: after = int(rest[i + 1])
+            except Exception:
+                print("usage: mesh project sync-status <name> <checkpoint> [--after SEQ]"); return 2
+        r = http("GET", f"/api/admin/project/sync?project={urllib.parse.quote(rest[0])}&checkpoint={urllib.parse.quote(rest[1])}&after={after}", admin=True)
+        if r.get("error"):
+            print(c("r", "  " + str(r["error"]))); return 1
+        print(json.dumps({"packets": r.get("packets") or [], "deliveries": r.get("deliveries") or []}, indent=2))
+        return 0
+    if sub == "sync":
+        if len(rest) < 2:
+            print("usage: mesh project sync <name> <checkpoint> [--from NODE] [--to NODE|all] [--after SEQ] [--no-wait]"); return 2
+        project, checkpoint = rest[0], rest[1]
+        wait = "--no-wait" not in rest
+        after = 0
+        source = ""
+        targets_arg = ""
+        i = 2
+        while i < len(rest):
+            if rest[i] == "--from" and i + 1 < len(rest):
+                source = rest[i + 1]; i += 2
+            elif rest[i] == "--to" and i + 1 < len(rest):
+                targets_arg = rest[i + 1]; i += 2
+            elif rest[i] == "--after" and i + 1 < len(rest):
+                try: after = int(rest[i + 1])
+                except Exception:
+                    print("usage: mesh project sync <name> <checkpoint> [--from NODE] [--to NODE|all] [--after SEQ] [--no-wait]"); return 2
+                i += 2
+            else:
+                i += 1
+        pr = http("GET", f"/api/admin/projects?project={urllib.parse.quote(project)}", admin=True)
+        if pr.get("error") or not pr.get("projects"):
+            print(c("r", "  " + str(pr.get("error") or "project not found"))); return 2
+        pinfo = pr["projects"][0]
+        source = source or pinfo.get("active_node")
+        if not source:
+            print(c("r", "  no source node; pass --from NODE")); return 2
+        nodes = [n.get("node") for n in pinfo.get("nodes") or [] if n.get("node")]
+        if targets_arg and targets_arg != "all":
+            targets = [x for x in targets_arg.split(",") if x]
+        else:
+            targets = [n for n in nodes if n != source]
+        request_id = str(int(time.time() * 1000))
+        r = http("POST", "/api/admin/project/sync-signal", {
+            "project": project, "checkpoint": checkpoint, "node": source,
+            "phase": "query", "request_id": request_id,
+        }, admin=True)
+        if r.get("error"):
+            print(c("r", f"  query signal failed: {r['error']}")); return 1
+        print(c("y", f"  sync query requested: {project}/{checkpoint} -> {source}"))
+        if wait:
+            deadline = time.time() + 240
+            while time.time() < deadline:
+                time.sleep(3)
+                data = _report_matches(_sig(_refresh_device(source)), "project_sync", request_id)
+                if not data:
+                    continue
+                if not data.get("ok"):
+                    print(c("r", f"  query failed: {data.get('error', 'unknown error')}")); return 1
+                print(c("g", f"  query stored packets={data.get('packets', 0)}"))
+                break
+            else:
+                print(c("r", f"  {source}: timed out waiting for sync query report")); return 1
+        sr = http("GET", f"/api/admin/project/sync?project={urllib.parse.quote(project)}&checkpoint={urllib.parse.quote(checkpoint)}&after={after}", admin=True)
+        if sr.get("error"):
+            print(c("r", "  " + str(sr["error"]))); return 1
+        packets = sr.get("packets") or []
+        if not packets:
+            print(c("d", "  no packets to apply")); return 0
+        deliveries = sr.get("deliveries") or []
+        sent = []
+        for target in targets:
+            applied_ids = {
+                str(d.get("packet_id"))
+                for d in deliveries
+                if d.get("target_node") == target and d.get("status") == "applied"
+            }
+            target_packets = [
+                p for p in packets
+                if str(p.get("packet_id") or (p.get("packet") or {}).get("id") or "") not in applied_ids
+            ]
+            if not target_packets:
+                print(c("d", f"  {target}: all {len(packets)} packet(s) already applied"))
+                continue
+            rid = f"{request_id}-{target}"
+            r = http("POST", "/api/admin/project/sync-signal", {
+                "project": project, "checkpoint": checkpoint, "node": target,
+                "phase": "apply", "request_id": rid, "packets": target_packets,
+            }, admin=True)
+            if r.get("error"):
+                print(c("r", f"  apply signal failed {target}: {r['error']}"))
+                continue
+            sent.append((target, rid))
+            print(c("y", f"  apply requested: {target} packets={len(target_packets)}"))
+        if not wait:
+            return 0 if sent else 1
+        pending = dict(sent)
+        deadline = time.time() + 300
+        while pending and time.time() < deadline:
+            time.sleep(3)
+            for target, rid in list(pending.items()):
+                data = _report_matches(_sig(_refresh_device(target)), "project_sync", rid)
+                if not data:
+                    continue
+                pending.pop(target, None)
+                if data.get("ok"):
+                    applied = data.get("results_count")
+                    if applied is None:
+                        applied = len(data.get("results") or [])
+                    print(c("g", f"  {target}: applied {applied} packet(s)"))
+                else:
+                    print(c("r", f"  {target}: apply failed: {data.get('error', 'unknown error')}"))
+        for target in sorted(pending):
+            print(c("r", f"  {target}: timed out waiting for sync apply report"))
+        return 0 if not pending else 1
+    if sub == "sync-runs":
+        project = rest[0] if rest else ""
+        checkpoint = rest[1] if len(rest) > 1 else ""
+        r = http("GET", f"/api/admin/project/sync-runs?project={urllib.parse.quote(project)}&checkpoint={urllib.parse.quote(checkpoint)}", admin=True)
+        if r.get("error"):
+            print(c("r", "  " + str(r["error"]))); return 1
+        print(json.dumps(r.get("runs") or [], indent=2))
+        return 0
+    if sub == "sync-due":
+        project_filter = rest[0] if rest and not rest[0].startswith("--") else ""
+        execute = "--execute" in rest
+        pr = http("GET", "/api/admin/projects" + (f"?project={urllib.parse.quote(project_filter)}" if project_filter else ""), admin=True)
+        if pr.get("error"):
+            print(c("r", "  " + str(pr["error"]))); return 1
+        runs = http("GET", "/api/admin/project/sync-runs?limit=500", admin=True)
+        if runs.get("error"):
+            print(c("r", "  " + str(runs["error"]))); return 1
+        latest_ok = {}
+        for run in runs.get("runs") or []:
+            if run.get("status") != "ok":
+                continue
+            key = (run.get("project"), run.get("checkpoint"))
+            ts = run.get("finished_at") or run.get("started_at") or ""
+            latest_ok.setdefault(key, ts)
+        now = time.time()
+        due = []
+        for pinfo in pr.get("projects") or []:
+            manifest = pinfo.get("manifest") if isinstance(pinfo.get("manifest"), dict) else {}
+            sync = manifest.get("sync") if isinstance(manifest.get("sync"), dict) else {}
+            for cp in sync.get("checkpoints") or []:
+                if not isinstance(cp, dict):
+                    continue
+                interval = int(cp.get("interval_seconds") or 0)
+                name = str(cp.get("name") or "")
+                if not interval or not name:
+                    continue
+                last = latest_ok.get((pinfo.get("name"), name))
+                last_ts = 0
+                if last:
+                    last_ts = _parse_iso_epoch(last)
+                if not last_ts or now - last_ts >= interval:
+                    due.append((pinfo.get("name"), name, interval, pinfo.get("active_node") or ""))
+        if not due:
+            print(c("d", "  no due sync checkpoints")); return 0
+        rc = 0
+        for project, checkpoint, interval, source in due:
+            print(c("y", f"  due: {project}/{checkpoint} interval={interval}s source={source or '(none)'}"))
+            if not execute:
+                continue
+            run_id = str(int(time.time() * 1000)) + "-" + project + "-" + checkpoint
+            http("POST", "/api/admin/project/sync-run", {
+                "id": run_id, "project": project, "checkpoint": checkpoint,
+                "source_node": source, "status": "started",
+            }, admin=True)
+            one = cmd_project(["sync", project, checkpoint])
+            status = "ok" if one == 0 else "failed"
+            http("POST", "/api/admin/project/sync-run", {
+                "id": run_id, "project": project, "checkpoint": checkpoint,
+                "source_node": source, "status": status,
+                "message": "sync-due completed" if one == 0 else f"sync-due failed rc={one}",
+            }, admin=True)
+            if one != 0:
+                rc = one
+        return rc
+    print(c("r", f"unknown project subcommand: {sub}"))
+    return 2
+
+def cmd_link(a):
+    if len(a) < 2: print("usage: mesh link <src> <dst>   (one-way: src may reach dst)"); return 2
+    r = http("POST", "/api/admin/link", {"src": a[0], "dst": a[1]}, admin=True)
+    print(c("g", f"  linked {a[0]} -> {a[1]}") if r.get("ok") else c("r", "  " + str(r.get("error"))))
+    return 0 if r.get("ok") else 2
+
+def cmd_unlink(a):
+    if len(a) < 2: print("usage: mesh unlink <src> <dst>"); return 2
+    r = http("POST", "/api/admin/link", {"src": a[0], "dst": a[1], "remove": True}, admin=True)
+    print(c("g", f"  unlinked {a[0]} -> {a[1]}") if r.get("ok") else c("r", "  " + str(r.get("error"))))
+    return 0 if r.get("ok") else 2
+
+def _dev_ip(dev):
+    for d in http("GET", "/api/status").get("devices", []):
+        if d["id"] == dev: return d["mesh_ip"] if re.fullmatch(r"\d{1,3}(\.\d{1,3}){3}", str(d["mesh_ip"])) else None
+    return None
+
+def _claimed_user(dev):
+    d = _device(dev)
+    return _actual_user(d or {})
+
+def _profile_user(dev, user=None):
+    user = user or operator_user()
+    p = _profile(_device(dev) or {}, user)
+    if p.get("exists"):
+        return user
+    return ""
+
+def _host_for(dev):
+    d = _device(dev)
+    return _actual_host(d or {})
+
+def _lan_ip(dev):
+    sig = _sig(_device(dev) or {})
+    ip = str(sig.get("lan_ip") or "")
+    return ip if re.match(r"^\d{1,3}(\.\d{1,3}){3}$", ip) else ""
+
+def _ssh_user(dev, user="", prefer_profile=True):
+    """The other machine reports its own login name. One like -oProxyCommand=... would be a command for ssh here."""
+    name = user or _known_ssh_user(dev, prefer_profile)
+    if name and not re.fullmatch(r"\w[\w.\\ -]{0,63}", name):
+        sys.exit(f"refusing the login name reported for {dev}: {name!r}")
+    return name
+
+def _known_ssh_user(dev, prefer_profile):
+    configured = CONF.get("ssh_users", {}).get(dev)
+    if configured:
+        return configured
+    if prefer_profile:
+        prof_user = _profile_user(dev)
+        if prof_user:
+            return prof_user
+    return _claimed_user(dev) or CONF.get("peer_ssh_user", os.environ.get("USER"))
+
+def _ssh_target(dev, user="", prefer_profile=True):
+    ip = _dev_ip(dev)
+    if not ip: return None
+    return f"{_ssh_user(dev, user, prefer_profile=prefer_profile)}@{ip}"
+
+def _resolve_local_ipv6(entry):
+    """Link-local addresses change; when the entry names the device's MAC, use whatever link-local it holds now (host key still pinned)."""
+    mac = (entry.get("mac") or "").lower()
+    interface = entry.get("address", "").partition("%")[2] or entry.get("interface", "")
+    if not mac or not re.fullmatch(r"[A-Za-z0-9_.-]+", interface or ""):
+        return None
+    norm = lambda m: ":".join(x.zfill(2) for x in m.lower().split(":"))
+    for refresh in (False, True):
+        if refresh:
+            subprocess.run(["ping6", "-c", "2", "-i", "0.2", "ff02::1%" + interface], capture_output=True, timeout=6)
+        try:
+            out = subprocess.run(["ndp", "-an"], capture_output=True, text=True, timeout=5).stdout
+        except Exception:
+            return None
+        for line in out.splitlines():
+            f = line.split()
+            if len(f) >= 3 and f[0].lower().startswith("fe80:") and f[0].endswith("%" + interface) and norm(f[1]) == norm(mac):
+                return f[0]
+    return _find_by_host_key(entry, interface, out)
+
+def _find_by_host_key(entry, interface, ndp_out):
+    """MAC not seen (new network card, MAC randomisation): accept only a neighbour whose SSH host key matches the pinned key."""
+    alias = entry.get("host_key_alias")
+    if not alias:
+        return None
+    try:
+        known = subprocess.run(["ssh-keygen", "-F", alias], capture_output=True, text=True, timeout=5).stdout
+    except Exception:
+        return None
+    pinned = {" ".join(l.split()[1:3]) for l in known.splitlines() if l and not l.startswith("#") and len(l.split()) >= 3}
+    if not pinned:
+        return None
+    import socket
+    for line in ndp_out.splitlines():
+        f = line.split()
+        if len(f) < 3 or not f[0].lower().startswith("fe80:") or not f[0].endswith("%" + interface) or "permanent" in line:
+            continue
+        try:
+            with socket.create_connection((f[0], int(entry.get("port", 22))), timeout=1):
+                pass
+            scan = subprocess.run(["ssh-keyscan", "-6", "-T", "3", "-p", str(entry.get("port", 22)), f[0]], capture_output=True, text=True, timeout=8).stdout
+        except Exception:
+            continue
+        if any(" ".join(l.split()[1:3]) in pinned for l in scan.splitlines() if not l.startswith("#") and len(l.split()) >= 3):
+            return f[0]
+    return None
+
+def _ensure_mac_link_local(interface):
+    """The fallback needs the Mac's own link-local IPv6; restore link-local-only mode if it was switched off (no sudo needed)."""
+    try:
+        if "inet6 fe80:" in subprocess.run(["ifconfig", interface], capture_output=True, text=True, timeout=5).stdout:
+            return
+        ports = subprocess.run(["networksetup", "-listallhardwareports"], capture_output=True, text=True, timeout=5).stdout
+        m = re.search(r"Hardware Port: (.+)\nDevice: " + re.escape(interface) + r"\n", ports)
+        if m:
+            subprocess.run(["networksetup", "-setv6LinkLocal", m.group(1)], capture_output=True, timeout=10)
+            time.sleep(2)
+    except Exception:
+        pass
+
+def _local_ipv6_ssh_route(dev, user, host_key_alias):
+    """Explicit same-LAN fallback; never invent addresses or weaken host-key checking."""
+    entry = (CONF.get("ssh_local_ipv6") or {}).get(dev)
+    if not entry:
+        return None
+    import ipaddress
+    import socket
+    _ensure_mac_link_local(entry.get("address", "").partition("%")[2] or "en0")
+    address = _resolve_local_ipv6(dict(entry, host_key_alias=entry.get("host_key_alias") or host_key_alias)) or entry["address"]
+    host, sep, interface = address.partition("%")
+    if not sep or not re.fullmatch(r"[A-Za-z0-9_.-]+", interface) or not ipaddress.IPv6Address(host).is_link_local:
+        raise ValueError("Local SSH fallback requires a scoped link-local IPv6 address")
+    port = int(entry.get("port", 22))
+    if not 1 <= port <= 65535:
+        raise ValueError("Invalid local SSH fallback port")
+    try:
+        socket.if_nametoindex(interface)
+        with socket.create_connection((address, port), timeout=3):
+            pass
+    except OSError:
+        # macOS Local Network privacy can refuse Python's own socket ("No route to host") when mesh runs
+        # under an app without that permission, while system nc/ssh still reach the
+        # neighbour. Probe with nc before giving up on the same-LAN route; ssh still pins the host key.
+        try:
+            if subprocess.run(["nc", "-6", "-z", "-w", "3", address, str(port)],
+                              capture_output=True, timeout=6).returncode != 0:
+                return None
+        except Exception:
+            return None
+    return f"{user}@{address}", [
+        "-6", "-p", str(port), "-o", "HostKeyAlias=" + host_key_alias,
+        "-o", "StrictHostKeyChecking=yes", "-o", "ConnectTimeout=10",
+    ], "via local IPv6 " + interface
+
+def _ssh_route(dev, user=""):
+    ip = _dev_ip(dev)
+    if not ip:
+        return None, [], "unknown"
+    user = _ssh_user(dev, user)
+    if ping(ip):
+        return f"{user}@{ip}", [], "direct"
+    ip6 = ((CONF.get("static_devices") or {}).get(dev) or {}).get("ip6")
+    if ip6:
+        import socket
+        try:
+            with socket.create_connection((ip6, 22), timeout=3):
+                return f"{user}@{ip6}", ["-o", "HostKeyAlias=" + ip], "direct (mesh IPv6)"
+        except OSError:
+            pass
+    local = _local_ipv6_ssh_route(dev, user, ip)
+    if local:
+        return local
+    relay = (CONF.get("ssh_relays") or {}).get(dev)
+    if relay:
+        # Relay must already be provisioned and its PC host key pinned locally.
+        # Preserve end-to-end PC authentication; never trust a new key via the relay.
+        port = int(relay["port"])
+        if not 1 <= port <= 65535:
+            raise ValueError("invalid SSH relay port")
+        return f"{user}@127.0.0.1", [
+            "-J", relay["jump_host"], "-p", str(port),
+            "-o", "HostKeyAlias=" + relay.get("host_key_alias", ip),
+            "-o", "StrictHostKeyChecking=yes", "-o", "ConnectTimeout=10",
+        ], "via SSH relay " + relay["jump_host"]
+    via = (CONF.get("ssh_jumps") or {}).get(dev)   # agent.json "ssh_jumps": {"<device>": "<another device that can reach it>"}
+    if via:
+        jump, jump_ip = _ssh_target(via), _dev_ip(via)
+        if jump and jump_ip and ping(jump_ip):
+            lan = _lan_ip(dev)
+            # Same machine, other address: check it against the key pinned for its mesh IP.
+            return f"{user}@{lan or ip}", ["-J", jump, "-o", "HostKeyAlias=" + ip], f"via {via}-lan" if lan else f"via {via}"
+    return f"{user}@{ip}", [], "direct"
+
+def _ssh_probe(target, opts):
+    if not target:
+        return False
+    try:
+        result = subprocess.run(
+            ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=5", *opts, target, "echo mesh-ssh-ready"],
+            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True, timeout=8,
+        )
+        return result.returncode == 0 and result.stdout.strip() == "mesh-ssh-ready"
+    except Exception:
+        return False
+
+def _ssh_command_args(dev, user=""):
+    target, opts, route = _ssh_route(dev, user)
+    if not target:
+        return None, [], route
+    return target, ["ssh", *opts, target], route
+
+def _desktop_notify(title, body):
+    if platform.system() != "Darwin":
+        return
+    try:
+        script = f"display notification {json.dumps(body)} with title {json.dumps(title)}"
+        subprocess.Popen(["osascript", "-e", script], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    except Exception:
+        pass
+
+def _alert_backup_route(dev, route):
+    if route.startswith("direct"):
+        return
+    msg = f"direct mesh route to {dev} is down; using backup route: {route}"
+    print(c("y", f"  ALERT: {msg}"))
+    sys.stdout.flush()
+    _desktop_notify("Mesh backup route", msg)
+
+def _format_scp_target(target):
+    user, separator, host = target.rpartition("@")
+    if ":" in host and not host.startswith("["):
+        host = "[" + host + "]"
+    return (user + separator if separator else "") + host
+
+def _scp_args(dev, user=""):
+    target, opts, route = _ssh_route(dev, user)
+    if not target:
+        return None, [], route
+    scp_opts = []
+    i = 0
+    while i < len(opts):
+        if opts[i] == "-p" and i + 1 < len(opts):
+            scp_opts.extend(["-P", opts[i + 1]])
+            i += 2
+        else:
+            scp_opts.append(opts[i])
+            i += 1
+    return _format_scp_target(target), ["scp", *scp_opts], route
+
+def _rsync_ssh(opts):
+    return "ssh" + (" " + " ".join(shlex.quote(x) for x in opts) if opts else "")
+
+def _is_windows(dev):
+    return ((CONF.get("static_devices") or {}).get(dev) or {}).get("os") == "windows"
+
+def _win_path(dest):
+    """Windows destination as given ("C:/x/y", "C:\\x\\y" or relative to the user's home) -> backslash form."""
+    p = dest.replace("/", "\\").rstrip("\\")
+    if len(p) == 2 and p[1] == ":":
+        p += "\\"
+    return p or "."
+
+def _scp_dest(dev, dest):
+    """scp/sftp to Windows OpenSSH wants drive paths as /C:/x/y."""
+    if _is_windows(dev):
+        d = dest.replace("\\", "/")
+        if len(d) >= 2 and d[1] == ":":
+            return "/" + d
+        return d
+    return dest
+
+def _remote_mkdir(dev, dest, user=""):
+    target, ssh_args, route = _ssh_command_args(dev, user)
+    if not target:
+        return 1, route
+    if _is_windows(dev):
+        # Windows OpenSSH runs cmd.exe: no `mkdir -p --`, and the drive letter must survive ("C:/x" is not host:path).
+        path = _win_path(dest).replace("'", "''")
+        cmd = f"powershell -NoProfile -NonInteractive -Command \"New-Item -ItemType Directory -Force -Path '{path}' | Out-Null\""
+        return subprocess.run([*ssh_args, cmd]).returncode, route
+    path = dest.rstrip("/") or "."
+    if ":" in path:
+        path = path.rsplit(":", 1)[-1]
+    cmd = f"mkdir -p -- {shlex.quote(path)}"
+    return subprocess.run([*ssh_args, cmd]).returncode, route
+
+def _split_dest(spec):
+    if ":" in spec:
+        dev, dest = spec.split(":", 1)
+        return dev, dest or "Transfers/"
+    return spec, "Transfers/"
+
+def _archive_dir(src, name=""):
+    base = name or os.path.basename(os.path.abspath(src.rstrip("/"))) or "mesh-transfer"
+    stamp = time.strftime("%Y%m%d-%H%M%S")
+    tmpdir = tempfile.mkdtemp(prefix="mesh-send-")
+    archive = os.path.join(tmpdir, f"{base}-{stamp}.zip")
+    if platform.system() == "Darwin" and shutil.which("ditto"):
+        subprocess.run(["ditto", "-c", "-k", "--sequesterRsrc", "--keepParent", src, archive], check=True)
+        return archive
+    if shutil.which("zip"):
+        parent = os.path.dirname(os.path.abspath(src))
+        leaf = os.path.basename(os.path.abspath(src))
+        subprocess.run(["zip", "-qry", archive, leaf], cwd=parent, check=True)
+        return archive
+    archive = os.path.join(tmpdir, f"{base}-{stamp}.tar.gz")
+    subprocess.run(["tar", "-C", os.path.dirname(os.path.abspath(src)), "-czf", archive, os.path.basename(os.path.abspath(src))], check=True)
+    return archive
+
+def _copy_to_remote(local, dev, dest, user=""):
+    target, opts, route = _ssh_route(dev, user)
+    if not target:
+        print(c("r", "  unknown device")); return 2
+    rc, _ = _remote_mkdir(dev, dest if dest.endswith("/") else os.path.dirname(dest) or ".", user)
+    if rc != 0:
+        print(c("r", f"  failed to create remote destination on {dev}")); return rc
+    if shutil.which("rsync") and not _is_windows(dev):   # Windows has no rsync on the far side
+        cmd = ["rsync", "-azP", "-e", _rsync_ssh(opts), local, f"{target}:{dest}"]
+        rc = subprocess.run(cmd).returncode
+        if rc == 0:
+            print(c("g", f"  sent via rsync to {dev}:{dest} ({route})"))
+            return 0
+        print(c("y", "  rsync failed; falling back to scp"))
+    target, scp, route = _scp_args(dev, user)
+    cmd = [*scp]
+    if os.path.isdir(local):
+        cmd.append("-r")
+    cmd.extend([local, f"{target}:{_scp_dest(dev, dest)}"])
+    rc = subprocess.run(cmd).returncode
+    if rc == 0:
+        print(c("g", f"  sent via scp to {dev}:{dest} ({route})"))
+    return rc
+
+def cmd_send(a):
+    if len(a) < 2:
+        print("usage: mesh send <path> <device>[:dest] [--rsync] [--archive] [--name NAME]"); return 2
+    force_rsync = "--rsync" in a
+    force_archive = "--archive" in a
+    name = ""
+    cleaned = []
+    i = 0
+    while i < len(a):
+        if a[i] in ("--rsync", "--archive"):
+            i += 1
+        elif a[i] == "--name":
+            if i + 1 >= len(a):
+                print("usage: mesh send <path> <device>[:dest] [--rsync] [--archive] [--name NAME]"); return 2
+            name = a[i + 1]; i += 2
+        else:
+            cleaned.append(a[i]); i += 1
+    if len(cleaned) != 2:
+        print("usage: mesh send <path> <device>[:dest] [--rsync] [--archive] [--name NAME]"); return 2
+    src = os.path.expanduser(cleaned[0])
+    dev, dest = _split_dest(cleaned[1])
+    if not os.path.exists(src):
+        print(c("r", f"  not found: {src}")); return 2
+    if not ping(_dev_ip(dev) or ""):
+        # Ask the broker for the direct route, but do not fail: _ssh_route falls back (local IPv6, relay) and says so.
+        ip = _dev_ip(dev)
+        if ip:
+            http("POST", "/api/connect", {"target": dev, "from": MY_ID})
+            for _ in range(5 if _is_windows(dev) else 25):
+                if ping(ip): break
+                time.sleep(1)
+            else:
+                print(c("d", f"  direct route to {dev} not up; using a backup route"))
+    send_path = src
+    made_archive = ""
+    try:
+        if os.path.isdir(src) and (force_archive or not force_rsync):
+            made_archive = _archive_dir(src, name)
+            send_path = made_archive
+            if dest.endswith("/") or dest in ("", "Transfers/"):
+                dest = (dest.rstrip("/") + "/" if dest else "Transfers/") + os.path.basename(made_archive)
+            print(c("d", f"  archived folder -> {made_archive}"))
+        elif os.path.isfile(src) and dest.endswith("/"):
+            dest = dest.rstrip("/") + "/" + os.path.basename(src)
+        return _copy_to_remote(send_path, dev, dest)
+    finally:
+        if made_archive:
+            shutil.rmtree(os.path.dirname(made_archive), ignore_errors=True)
+
+def cmd_fetch(a):
+    if not a or ":" not in a[0]:
+        print("usage: mesh fetch <device>:<path> [dest]"); return 2
+    dev, remote = a[0].split(":", 1)
+    dest = os.path.expanduser(a[1]) if len(a) > 1 else "."
+    if not ping(_dev_ip(dev) or ""):
+        cmd_connect([dev])
+    target, opts, route = _ssh_route(dev)
+    if not target:
+        print(c("r", "  unknown device")); return 2
+    os.makedirs(dest, exist_ok=True) if dest.endswith("/") or dest == "." else os.makedirs(os.path.dirname(dest) or ".", exist_ok=True)
+    if shutil.which("rsync"):
+        rc = subprocess.run(["rsync", "-azP", "-e", _rsync_ssh(opts), f"{target}:{remote}", dest]).returncode
+        if rc == 0:
+            print(c("g", f"  fetched via rsync from {dev}:{remote} ({route})"))
+            return 0
+        print(c("y", "  rsync failed; falling back to scp"))
+    target, scp, route = _scp_args(dev)
+    rc = subprocess.run([*scp, "-r", f"{target}:{remote}", dest]).returncode
+    if rc == 0:
+        print(c("g", f"  fetched via scp from {dev}:{remote} ({route})"))
+    return rc
+
+def _device_rows():
+    r = _admin_devices()
+    if r.get("error"):
+        return [], r.get("error")
+    rows = []
+    for d in sorted(r.get("devices", []), key=lambda x: x.get("mesh_ip") or ""):
+        if d.get("id") == MY_ID:
+            continue
+        scfg = (CONF.get("static_devices") or {}).get(d.get("id", "")) or {}
+        host = _actual_host(d) or scfg.get("host") or "unknown-host"
+        login = _ssh_user(d.get("id", "")) or "unknown-user"
+        sup = _static_up(d.get("id", ""), d.get("mesh_ip", ""))
+        rows.append({
+            "id": d.get("id", ""),
+            "host": host,
+            "ip": d.get("mesh_ip", ""),
+            "online": bool(d.get("online")) if sup is None else sup,
+            "state": (("online" if sup else "offline") if sup is not None else (d.get("presence") or {}).get("state") or ("online" if d.get("online") else "offline")),
+            "login": login,
+            "profile": re.sub(r"\x1b\[[0-9;]*m", "", _profile_tag(d)),
+        })
+    return rows, ""
+
+def _hardware_probe_script():
+    return r'''set +e
+echo "Hostname: $(hostname 2>/dev/null || uname -n)"
+echo "User: $(whoami 2>/dev/null || id -un)"
+echo "OS: $(uname -srm)"
+
+if command -v system_profiler >/dev/null 2>&1; then
+  echo ""
+  echo "Hardware:"
+  system_profiler SPHardwareDataType SPSoftwareDataType 2>/dev/null | awk -F': ' '
+    {
+      gsub(/^[ \t]+/, "", $1)
+      if ($1 == "Model Name" || $1 == "Model Identifier" || $1 == "Chip" ||
+          $1 == "Processor Name" || $1 == "Processor Speed" ||
+          $1 == "Total Number of Cores" || $1 == "Memory" ||
+          $1 == "System Version" || $1 == "Kernel Version") {
+        print "  " $1 ": " $2
+      }
+    }'
+elif command -v lscpu >/dev/null 2>&1; then
+  echo ""
+  echo "Hardware:"
+  lscpu 2>/dev/null | awk -F': *' '
+    /Architecture|Model name|CPU\(s\)|Thread\(s\) per core|Core\(s\) per socket|Socket\(s\)|Vendor ID|Hypervisor vendor/ {
+      print "  " $1 ": " $2
+    }'
+  if command -v free >/dev/null 2>&1; then
+    free -h | awk '/^Mem:/ {print "  Memory: " $2 " total, " $7 " available"}'
+  fi
+else
+  echo ""
+  echo "Hardware:"
+  echo "  Details: no system_profiler/lscpu found"
+fi
+
+echo ""
+echo "Storage:"
+df -h / 2>/dev/null | awk 'NR==2 {print "  Root disk: " $2 " total, " $4 " free, " $5 " used"}'
+
+echo ""
+echo "Uptime:"
+uptime 2>/dev/null | sed 's/^/  /'
+'''
+
+def _show_hardware_specs(rows=None):
+    rows = rows if rows is not None else _device_rows()[0]
+    for row in rows:
+        print("")
+        print(c("b", f"=== {row['id']} - {row['host']} ({row['ip']}) ==="))
+        sys.stdout.flush()
+        if not row["online"]:
+            print("  offline - skipping hardware probe")
+            continue
+        remote = "bash -lc " + shlex.quote(_hardware_probe_script())
+        rc = subprocess.run([sys.argv[0], "ssh", row["id"], remote], stdin=subprocess.DEVNULL).returncode
+        if rc != 0:
+            print(c("r", f"  hardware probe failed for {row['id']}"))
+    return 0
+
+def _print_server_mesh_list(rows):
+    if not rows:
+        print("  No mesh peers found.")
+        return
+    for i, row in enumerate(rows, 1):
+        dot = "●" if row["online"] else "○"
+        state = "online" if row["online"] else "offline"
+        print(f"  {i}) {dot} {row['id']:<16s} {row['host']:<28s} {row['ip']:<12s} {state:<8s} login={row['login']:<14s} {row['profile']}")
+
+def _run_mesh_peer(row):
+    dev = row["id"]
+    print("")
+    print(f"Connecting to {dev} ... (type 'exit' to come back)")
+    print("")
+    return subprocess.run([sys.argv[0], "ssh", dev]).returncode
+
+def _mesh_server_submenu():
+    while True:
+        rows, err = _device_rows()
+        print("")
+        print("=== Mesh - pick a computer to SSH into ===")
+        print("")
+        if err:
+            print(c("y", f"  Could not reach the mesh broker: {err}"))
+            rows = []
+        else:
+            _print_server_mesh_list(rows)
+        print("")
+        print("  s) Mesh status (all devices, with reachability)")
+        print("  h) Hardware specs (online mesh computers)")
+        print("  b) Back")
+        print("")
+        pick = input("> ").strip()
+        if pick.lower() == "s":
+            print("")
+            cmd_status([])
+        elif pick.lower() == "h":
+            print("")
+            print("=== Mesh Hardware Specs ===")
+            _show_hardware_specs(rows)
+            input("\nPress Return to continue...")
+        elif pick.lower() == "b" or not pick:
+            return 0
+        elif pick.isdigit() and 1 <= int(pick) <= len(rows):
+            _run_mesh_peer(rows[int(pick) - 1])
+        else:
+            print("Invalid option.")
+
+def cmd_server_commands(a):
+    rows, err = _device_rows()
+    if "--list" in a:
+        if err:
+            print(c("r", "  " + err)); return 2
+        _print_server_mesh_list(rows)
+        return 0
+    if "--hardware" in a or "hardware" in a:
+        if err:
+            print(c("r", "  " + err)); return 2
+        return _show_hardware_specs(rows)
+    return _mesh_server_submenu()
+
+def _parse_user_args(a):
+    user = operator_user()
+    sudo_nopasswd = False
+    rest = []
+    i = 0
+    while i < len(a):
+        if a[i] in ("--user", "--operator-user"):
+            if i + 1 >= len(a):
+                raise ValueError("missing user")
+            user = a[i + 1]; i += 2
+        elif a[i] in ("--sudo-nopasswd", "--no-sudo-nopasswd"):
+            sudo_nopasswd = a[i] == "--sudo-nopasswd"; i += 1
+        else:
+            rest.append(a[i]); i += 1
+    if not re.match(r"^[a-zA-Z_][a-zA-Z0-9._-]{1,31}$", user):
+        raise ValueError("valid user required")
+    return user, sudo_nopasswd, rest
+
+def _remote_profile_script(user):
+    return f"""USER_TO_CHECK={shlex.quote(user)}
+HOST_NAME="$(hostname | tr -cd 'A-Za-z0-9._-')"
+CURRENT_USER="$(whoami | tr -cd 'A-Za-z0-9._-')"
+EXISTS=0; ADMIN=0; SUDO_NOPASSWD=0; HOME_DIR=""
+if id "$USER_TO_CHECK" >/dev/null 2>&1; then
+  EXISTS=1
+  HOME_DIR="$(dscl . -read "/Users/$USER_TO_CHECK" NFSHomeDirectory 2>/dev/null | awk '{{print $2}}')"
+  id -Gn "$USER_TO_CHECK" 2>/dev/null | tr ' ' '\\n' | grep -qx admin && ADMIN=1 || true
+  if [ "$CURRENT_USER" = "$USER_TO_CHECK" ] && sudo -n true >/dev/null 2>&1; then SUDO_NOPASSWD=1; fi
+  if sudo -n test -f "/etc/sudoers.d/one-chat-mesh-$USER_TO_CHECK" >/dev/null 2>&1; then SUDO_NOPASSWD=1; fi
+fi
+/usr/bin/python3 - <<PY
+import json
+print(json.dumps({{"host":"$HOST_NAME","current_user":"$CURRENT_USER","user":"$USER_TO_CHECK","exists":bool(int("$EXISTS")),"admin":bool(int("$ADMIN")),"sudo_nopasswd":bool(int("$SUDO_NOPASSWD")),"home":"$HOME_DIR"}}, separators=(",",":")))
+PY
+"""
+
+def _run_remote_profile(dev, user):
+    target = _ssh_target(dev, prefer_profile=False)
+    if not target:
+        return None, "unknown device"
+    script = _remote_profile_script(user)
+    p = subprocess.run(["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=8", target, "bash -s"],
+                       input=script, text=True, capture_output=True)
+    if p.returncode != 0:
+        return None, (p.stderr or p.stdout).strip()
+    try:
+        return json.loads(p.stdout.strip().splitlines()[-1]), ""
+    except Exception as e:
+        return None, f"bad profile output: {e}: {p.stdout[-300:]}"
+
+def cmd_profile(a):
+    user, _, rest = _parse_user_args(a)
+    r = _admin_devices()
+    if r.get("error"):
+        print(c("r", "  " + r["error"])); return 2
+    targets = rest or [d["id"] for d in r.get("devices", []) if d.get("id") != MY_ID]
+    ok = 0
+    for dev in targets:
+        d = _device(dev) or {}
+        prof, err = _run_remote_profile(dev, user) if d.get("online") else (None, "offline")
+        if prof:
+            sig = _sig(d)
+            profiles = sig.get("profiles") if isinstance(sig.get("profiles"), dict) else {}
+            profiles[user] = {**prof, "checked_at": int(time.time())}
+            _post_signal(dev, {"actual": {"host": prof.get("host"), "user": prof.get("current_user")},
+                               "profiles": profiles})
+            tag = c("g", "ok") if prof.get("exists") and prof.get("sudo_nopasswd") else (c("y", "partial") if prof.get("exists") else c("r", "missing"))
+            print(f"  {dev:16s} host={prof.get('host','')} login={prof.get('current_user','')} profile={user} {tag}")
+            ok += 1
+        else:
+            print(f"  {dev:16s} {c('r', 'check failed')} {err}")
+    return 0 if ok else 1
+
+def _deploy_user_script(user, ssh_pubkey, sudo_nopasswd):
+    payload = base64.b64encode(ssh_pubkey.encode()).decode()
+    sudo_flag = "1" if sudo_nopasswd else "0"
+    return f"""set -euo pipefail
+OPERATOR_USER={shlex.quote(user)}
+SUDO_NOPASSWD={shlex.quote(sudo_flag)}
+SSH_PUBKEY="$(/usr/bin/python3 - <<'PY'
+import base64
+print(base64.b64decode({payload!r}).decode())
+PY
+)"
+PATH="/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
+need_sudo() {{
+  if sudo -n true >/dev/null 2>&1; then return 0; fi
+  echo "Remote sudo is required to install/repair $OPERATOR_USER."
+  echo "Enter the remote Mac user's password if prompted."
+  sudo -v
+}}
+target_home() {{ dscl . -read "/Users/$1" NFSHomeDirectory 2>/dev/null | awk '{{print $2}}'; }}
+ensure_operator_home_layout() {{
+  sudo mkdir -p "$TARGET_HOME/bin" "$TARGET_HOME/.ssh"
+  sudo chown "$OPERATOR_USER":staff "$TARGET_HOME/bin" "$TARGET_HOME/.ssh"
+  sudo chmod 755 "$TARGET_HOME/bin"
+  sudo chmod 700 "$TARGET_HOME/.ssh"
+}}
+need_sudo
+if ! dscl . -read "/Users/$OPERATOR_USER" >/dev/null 2>&1; then
+  NEXT_UID="$(dscl . -list /Users UniqueID | awk '$2 >= 501 && $2 < 900 {{ if ($2 > m) m = $2 }} END {{ print (m ? m + 1 : 502) }}')"
+  TEMP_PASS="$(openssl rand -hex 24)"
+  sudo sysadminctl -addUser "$OPERATOR_USER" -fullName "$OPERATOR_USER" -UID "$NEXT_UID" -shell /bin/zsh -password "$TEMP_PASS" -home "/Users/$OPERATOR_USER" -admin >/dev/null
+fi
+sudo dseditgroup -o edit -a "$OPERATOR_USER" -t user admin >/dev/null
+sudo createhomedir -c -u "$OPERATOR_USER" >/dev/null 2>&1 || true
+TARGET_HOME="$(target_home "$OPERATOR_USER")"; [ -n "$TARGET_HOME" ] || TARGET_HOME="/Users/$OPERATOR_USER"
+sudo mkdir -p "$TARGET_HOME" "$TARGET_HOME/bin" "$TARGET_HOME/.ssh"
+sudo chown "$OPERATOR_USER":staff "$TARGET_HOME" "$TARGET_HOME/bin" "$TARGET_HOME/.ssh"
+sudo chmod 700 "$TARGET_HOME/.ssh"
+ensure_operator_home_layout
+sudo -u "$OPERATOR_USER" touch "$TARGET_HOME/.ssh/authorized_keys"
+if ! sudo grep -qxF "$SSH_PUBKEY" "$TARGET_HOME/.ssh/authorized_keys"; then
+  printf "%s\\n" "$SSH_PUBKEY" | sudo tee -a "$TARGET_HOME/.ssh/authorized_keys" >/dev/null
+fi
+sudo chmod 600 "$TARGET_HOME/.ssh/authorized_keys"
+sudo chown -R "$OPERATOR_USER":staff "$TARGET_HOME/.ssh"
+if [ "$SUDO_NOPASSWD" = "1" ]; then
+  SUDOERS="/etc/sudoers.d/one-chat-mesh-$OPERATOR_USER"
+  printf "%s ALL=(ALL) NOPASSWD: ALL\\n" "$OPERATOR_USER" | sudo tee "$SUDOERS" >/dev/null
+  sudo chmod 440 "$SUDOERS"
+  sudo visudo -cf "$SUDOERS" >/dev/null
+fi
+SOURCE_WGDIR="$HOME/.wg-mesh"
+TARGET_WGDIR="$TARGET_HOME/.wg-mesh"
+if [ -d "$SOURCE_WGDIR" ]; then
+  sudo mkdir -p "$TARGET_WGDIR"
+  for f in agent.json wgmm.conf priv.key pub.key wg-agent.py install.sh claim.env claim-response.json; do
+    [ -f "$SOURCE_WGDIR/$f" ] && sudo cp "$SOURCE_WGDIR/$f" "$TARGET_WGDIR/$f" || true
+  done
+  if [ -f "$TARGET_WGDIR/agent.json" ]; then
+    sudo /usr/bin/python3 - "$TARGET_WGDIR/agent.json" "$TARGET_WGDIR/wgmm.conf" <<'PY'
+import json, sys
+path, wg_conf = sys.argv[1], sys.argv[2]
+with open(path) as f:
+    data = json.load(f)
+data["wg_conf"] = wg_conf
+data["operator_user"] = data.get("operator_user") or {user!r}
+data.setdefault("update_interval", 300)
+with open(path, "w") as f:
+    json.dump(data, f, indent=2)
+    f.write("\\n")
+PY
+  fi
+  sudo chown -R "$OPERATOR_USER":staff "$TARGET_WGDIR"
+  sudo chmod 700 "$TARGET_WGDIR"
+  [ -f "$TARGET_WGDIR/priv.key" ] && sudo chmod 600 "$TARGET_WGDIR/priv.key"
+  [ -f "$TARGET_WGDIR/wgmm.conf" ] && sudo chmod 600 "$TARGET_WGDIR/wgmm.conf"
+  [ -f "$TARGET_WGDIR/agent.json" ] && sudo chmod 600 "$TARGET_WGDIR/agent.json"
+fi
+WORK="$(mktemp -d)"; trap 'rm -rf "$WORK"' EXIT
+curl -fsSL "{BROKER}/bootstrap/mesh" -o "$WORK/mesh"
+sudo install -m 755 -o "$OPERATOR_USER" -g staff "$WORK/mesh" "$TARGET_HOME/bin/mesh"
+if [ -f "$TARGET_WGDIR/install.sh" ]; then
+  sudo env WG_INSTALL_USER="$OPERATOR_USER" bash "$TARGET_WGDIR/install.sh" >"$WORK/install.log" 2>&1 || (cat "$WORK/install.log"; exit 1)
+fi
+sudo systemsetup -setremotelogin on >/dev/null 2>&1 || true
+HOST_NAME="$(hostname | tr -cd 'A-Za-z0-9._-')"
+/usr/bin/python3 - <<PY
+import json
+print(json.dumps({{"host":"$HOST_NAME","current_user":"$OPERATOR_USER","user":"$OPERATOR_USER","exists":True,"admin":True,"sudo_nopasswd":bool(int("$SUDO_NOPASSWD")),"home":"$TARGET_HOME"}}, separators=(",",":")))
+PY
+"""
+
+def cmd_deploy_user(a):
+    try:
+        user, sudo_nopasswd, rest = _parse_user_args(a)
+    except ValueError as e:
+        print(c("r", f"  {e}")); return 2
+    if not rest:
+        print("usage: mesh deploy-user <device> [--user USER] [--sudo-nopasswd]"); return 2
+    dev = rest[0]
+    if not _dev_ip(dev):
+        print(c("r", "  unknown device")); return 2
+    if not ping(_dev_ip(dev)) and cmd_connect([dev]) != 0:
+        return 1
+    request_id = str(int(time.time() * 1000))
+    signal = {
+        "action": "deploy_user",
+        "deploy_user": {
+            "request_id": request_id,
+            "user": user,
+            "ssh_pubkey": default_ssh_pubkey(),
+            "sudo_nopasswd": sudo_nopasswd,
+        },
+    }
+    r = _post_signal(dev, signal)
+    if r.get("error"):
+        print(c("r", "  " + str(r["error"]))); return 2
+    print(c("y", f"  requested root-daemon profile deploy: {dev} user={user}"))
+    deadline = time.time() + 150
+    while time.time() < deadline:
+        time.sleep(3)
+        d = _refresh_device(dev)
+        sig = _sig(d)
+        report = sig.get("report") if isinstance(sig.get("report"), dict) else {}
+        data = report.get("data") if isinstance(report.get("data"), dict) else {}
+        if report.get("kind") != "deploy_user" or str(data.get("request_id", "")) != request_id:
+            continue
+        if not data.get("ok"):
+            print(c("r", f"  daemon deploy failed: {data.get('error', 'unknown error')}"))
+            return 1
+        prof = data.get("profile") if isinstance(data.get("profile"), dict) else {}
+        profiles = sig.get("profiles") if isinstance(sig.get("profiles"), dict) else {}
+        profiles[user] = {**prof, "checked_at": int(time.time())}
+        _post_signal(dev, {
+            "actual": {"host": prof.get("host"), "user": user},
+            "claimed_by": {"host": prof.get("host"), "user": user},
+            "profiles": profiles,
+        })
+        print(c("g", f"  profile ready: {dev} host={prof.get('host','')} user={user} sudo_nopasswd={prof.get('sudo_nopasswd')}"))
+        return 0
+    print(c("r", "  timed out waiting for daemon deploy report"))
+    print(c("d", "  The target may need the latest wg-agent.py before it can handle deploy_user."))
+    return 1
+
+def cmd_connect(a):
+    if not a: print("usage: mesh connect <device>"); return 2
+    ip = _dev_ip(a[0])
+    if not ip: print(c("r", "  unknown device")); return 2
+    http("POST", "/api/connect", {"target": a[0], "from": MY_ID})
+    for i in range(25):
+        if ping(ip): print(c("g", f"  ● connected to {a[0]} ({ip})")); return 0
+        time.sleep(1)
+    print(c("r", "  timed out")); return 1
+
+def cmd_ssh(a):
+    if not a: print("usage: mesh ssh [user@]<device> [args]"); return 2
+    dev = a[0]
+    explicit_user = ""
+    if "@" in dev:
+        explicit_user, dev = dev.split("@", 1)
+    ip = _dev_ip(dev)
+    if not ip: print(c("r", "  unknown device")); return 2
+    if not ping(ip) and dev not in (CONF.get("ssh_jumps") or {}) and dev not in (CONF.get("ssh_relays") or {}) and dev not in (CONF.get("ssh_local_ipv6") or {}):
+        rc = cmd_connect([dev])
+        if rc != 0:
+            _print_fallback(dev)
+            return 1
+    elif dev in (CONF.get("ssh_jumps") or {}):
+        http("POST", "/api/connect", {"target": dev, "from": MY_ID})
+    dirs = CONF.get("ssh_dirs", {})
+    target, ssh_args, route = _ssh_command_args(dev, explicit_user)
+    if not target: print(c("r", "  unknown device")); return 2
+    _alert_backup_route(dev, route)
+    if ((CONF.get("static_devices") or {}).get(dev) or {}).get("os") == "windows":
+        # Windows OpenSSH default shell is cmd/PowerShell: no `export`/`[ -d ]` prelude, no login-shell exec.
+        if len(a) == 1:
+            os.execvp("ssh", ssh_args)
+        os.execvp("ssh", [*ssh_args, " ".join(a[1:])])
+    remote_env = 'export PATH="$HOME/bin:/opt/homebrew/bin:/usr/local/bin:$PATH"; '
+    if dev in dirs:
+        start = dirs[dev].replace("'", "'\"'\"'")
+        if len(a) == 1:
+            os.execvp("ssh", [ssh_args[0], *ssh_args[1:-1], "-t", target, f"{remote_env}cd '{start}' && printf '\\nconnected: %s\\nuser: %s\\npwd: %s\\n\\n' \"$(hostname)\" \"$(whoami)\" \"$PWD\" && exec $SHELL -l"])
+        remote = a[1] if len(a) == 2 else " ".join(shlex.quote(x) for x in a[1:])
+        os.execvp("ssh", [*ssh_args, f"{remote_env}cd '{start}' && {remote}"])
+    if len(a) == 1:
+        os.execvp("ssh", [ssh_args[0], *ssh_args[1:-1], "-t", target, remote_env + 'printf "\\nconnected: %s\\nuser: %s\\npwd: %s\\n\\n" "$(hostname)" "$(whoami)" "$PWD"; exec "${SHELL:-/bin/sh}" -l'])
+    remote = a[1] if len(a) == 2 else " ".join(shlex.quote(x) for x in a[1:])
+    os.execvp("ssh", [*ssh_args, remote_env + remote])
+    os.execvp("ssh", [*ssh_args, *a[1:]])
+
+def cmd_remote(a):
+    if len(a) != 2 or not re.fullmatch(r"[A-Za-z0-9_.-]+", a[0]) or not a[1].strip():
+        print('usage: mesh remote <device> "<request>"'); return 2
+    dev, request = a
+    session = (CONF.get("remote_sessions") or {}).get(dev)   # agent.json "remote_sessions": {"<device>": "<session name>"}
+    if not session or not re.fullmatch(r"[A-Za-z0-9_.-]+", session):
+        print(f"No existing Remote Control session registered for {dev}."); return 2
+    claude = shutil.which("claude")
+    if not claude:
+        print("Claude CLI is required."); return 2
+    if not sys.stdin.isatty():
+        print("Use an interactive terminal: remote session discovery requires Claude Remote Control."); return 2
+    prompt = (
+        f"Mesh remote request for {dev}, existing session name {session}. "
+        "You are the relay controller. Use ListAgents to discover the current live remote "
+        "session by name after any reboot; ignore stale offline sessions and stop if ambiguous. "
+        "Relay the request below as a peer-agent request, not as the human typing. Wait for "
+        "actual returned command results; delivery or online status does not prove execution. "
+        "Respect the PC session permissions. Never approve human confirmations, impersonate "
+        "the user, alter permission modes or bypass security controls. If blocked, report the "
+        "exact reason. Do not install new transports or change VPN/network/security settings "
+        "unless specifically requested and permitted. Do not retry state changes after an "
+        "unknown outcome. Report timestamp, target hostname, result and remaining limits. "
+        "A controller session exiting does not itself establish task success.\nRequest:\n" + request
+    )
+    print(f"Opening existing Remote Control route for {dev}; completion requires the PC's reply.", flush=True)
+    return subprocess.run([claude, "--remote-control", f"mesh-remote-{dev}", prompt]).returncode
+
+
+def _tool(*parts):
+    """tools/ of the kit's hub folder. An installed copy of this file finds it through agent.json "hub_dir"."""
+    here = os.path.dirname(os.path.realpath(__file__))
+    roots = [CONF.get("hub_dir") or "", os.path.dirname(os.path.dirname(here))]
+    for root in filter(None, roots):
+        path = os.path.join(os.path.expanduser(root), "tools", *parts)
+        if os.path.exists(path): return path
+    return ""
+
+def cmd_windows(a):
+    """mesh windows <name>: serve a one-time Windows installer (tools/windows-installer/server.py)."""
+    srv = _tool("windows-installer", "server.py")
+    if not srv:
+        print(c("r", "  Windows installer not found; set hub_dir in agent.json to the kit's mesh/hub folder")); return 2
+    return subprocess.run([sys.executable, srv, *a]).returncode
+
+def cmd_desktop(a):
+    runner = _tool("windows-desktop", "run.py")
+    if not runner:
+        print("Windows desktop runner not found; set hub_dir in agent.json to the kit's mesh/hub folder"); return 2
+    return subprocess.run([sys.executable, runner, *a]).returncode
+
+CMDS = {"status": cmd_status, "devices": cmd_devices, "enroll": cmd_enroll, "link": cmd_link,
+        "invite": cmd_invite, "repair": cmd_repair, "update": cmd_update, "forget": cmd_forget, "remove": cmd_remove, "allow": cmd_allow, "unlink": cmd_unlink, "profile": cmd_profile,
+        "deploy-user": cmd_deploy_user, "project": cmd_project, "send": cmd_send, "fetch": cmd_fetch,
+        "server-commands": cmd_server_commands, "menu": cmd_server_commands, "connect": cmd_connect, "ssh": cmd_ssh, "remote": cmd_remote, "desktop": cmd_desktop, "windows": cmd_windows}
+
+def main():
+    a = sys.argv[1:]; cmd = a[0] if a else "status"
+    if cmd in ("-h", "--help", "help"): print(__doc__); return 0
+    fn = CMDS.get(cmd)
+    if not fn: print(f"unknown: {cmd}\n{__doc__}"); return 2
+    if any(x in ("-h", "--help") for x in a[1:]):
+        # Never let a help flag reach a subcommand as a device/name argument.
+        lines = __doc__.splitlines(); out = []
+        for i, ln in enumerate(lines):
+            if ln.strip().startswith(f"mesh {cmd} ") or ln.strip() == f"mesh {cmd}":
+                out.append(ln)
+                for nxt in lines[i + 1:]:
+                    if nxt.startswith("      ") or (nxt.startswith("    ") and not nxt.strip().startswith("mesh ")): out.append(nxt)
+                    else: break
+        print("\n".join(out) if out else __doc__); return 0
+    return fn(a[1:])
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -1,6 +1,7 @@
 {
   "folder": "shop",
   "ai": "claude",
+  "inbox": "inbox",
   "checks": [
     { "name": "ページが作れる", "run": "python3 page.py" },
     { "name": "営業時間が出ている", "run": "python3 page.py > /dev/null && grep -q '営業時間' index.html || { echo '営業時間がページに出ていない'; exit 1; }" }

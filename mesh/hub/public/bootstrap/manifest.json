@@ -1,0 +1,35 @@
+{
+  "version": "1",
+  "files": [
+    {
+      "name": "wg-agent.py",
+      "sha256": "771863ca99340a7f11abf7e9c425708f284bb062cac7676e3ac915efc404df3f",
+      "mode": "0700"
+    },
+    {
+      "name": "mesh_project_sdk.py",
+      "sha256": "caaf4815562fd462670404a29f9aebf6bab237b1182fdfb699ae5158fe649bf3",
+      "mode": "0644"
+    },
+    {
+      "name": "mesh",
+      "sha256": "83dd17671b982816f7b549054ef931033ef7fe844414c52a0765558835b95d2a",
+      "mode": "0755"
+    },
+    {
+      "name": "install.sh",
+      "sha256": "0224da5bac9e52e0a292888846f103ebf6adc5f63f5913b1b0217c6f1e9b387c",
+      "mode": "0755"
+    },
+    {
+      "name": "install-linux.sh",
+      "sha256": "3da0900dfa41102b221dacf719a07a02cb40f47b44ed058a563c719e83d421dd",
+      "mode": "0755"
+    },
+    {
+      "name": "uninstall.sh",
+      "sha256": "3a74b20a2588fc16f51dfeb9e7025ca6fe9e22256103ab8450117ee86e834160",
+      "mode": "0755"
+    }
+  ]
+}

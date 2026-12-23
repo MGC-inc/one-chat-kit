@@ -3,7 +3,7 @@
 
 きっかけは二つ。
   1. 決めた確認に、二回続けて落ちた（ページが開かない、出るはずの言葉がない、など）
-  2. お客さんからの頼みごとが、inbox フォルダに .txt で届いた
+  2. お客さんからの頼みごとが、inbox フォルダに .txt で届いた（job.json に "inbox": "inbox" と書いたときだけ）
 
 どちらでも、AIに直してもらったあと、このプログラムがもう一度確かめる。AIの「直りました」だけでは終わりにしない。
 頼みごとには返事の下書きを outbox に置く。送るのは人か、送ってよいと決めた別の仕組み。
@@ -23,6 +23,9 @@ import urllib.error
 import urllib.request
 from datetime import datetime
 from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from helper import TOOLS, too_wide  # noqa: E402
 
 CONFIRM = 2   # 一回だけの失敗は、たいてい通信の揺れ
 MOST = 3      # これだけ直しても通らなければ、人を呼ぶ
@@ -69,7 +72,10 @@ def look(check, folder):
 def ask(job, folder, what, given):
     """契約しているAIに、このフォルダの中だけで直してもらう"""
     prompt = PROMPT.format(what=what, given=given, rules="\n".join(f"- {rule}" for rule in job.get("rules", [])))
-    command = {"claude": ["claude", "-p", "--permission-mode", "acceptEdits", "--allowedTools", "Read,Edit,Write,Glob,Grep"],
+    if too_wide(folder):
+        return {"done": False, "cause": "フォルダが広すぎる", "needs": f"{folder} ではなく、直してよいフォルダだけを folder に書いてください"}
+    # --restricted: 触れるのはこのフォルダの中だけ。普段の設定で許したことや、メールなどのつながりは持ち込まない
+    command = {"claude": ["claude", "-p", "--restricted", "--strict-mcp-config", "--tools", TOOLS, "--permission-mode", "acceptEdits"],
                "codex": ["codex", "exec", "--skip-git-repo-check", "--sandbox", "workspace-write", "-"]}[job.get("ai", "claude")]
     done = subprocess.run(command, input=prompt, text=True, capture_output=True, cwd=folder, timeout=job.get("minutes", 15) * 60)
     found = re.findall(r"\{[^{}]*\"done\"[^{}]*\}", done.stdout, re.S)
@@ -85,8 +91,9 @@ def tick(path, ask=ask, look=look):
     """一回分。起きたことを返す"""
     path = Path(path).resolve()
     job, home = json.loads(path.read_text(encoding="utf-8")), path.parent / ".repair"
-    folder, inbox, outbox = (path.parent / job["folder"]).resolve(), path.parent / job.get("inbox", "inbox"), path.parent / job.get("outbox", "outbox")
-    home.mkdir(exist_ok=True)
+    # 頼みごとは、job.json に inbox と書いたときだけ読む。知らない人の文章でAIが動き、直したものはこのパソコンで動くため
+    folder, inbox, outbox = (path.parent / job["folder"]).resolve(), path.parent / job["inbox"] if job.get("inbox") else None, path.parent / job.get("outbox", "outbox")
+    home.mkdir(exist_ok=True, mode=0o700)
     said = []
     lock = open(home / "lock", "w")
     try:
@@ -111,7 +118,7 @@ def tick(path, ask=ask, look=look):
             return None
         tries[name] = tries.get(name, 0) + 1
         backup = home / "before" / f"{now().replace(':', '')} {re.sub(r'[^0-9A-Za-zぁ-んァ-ヶ一-龠ー.-]', '_', name)} {tries[name]}"
-        shutil.copytree(folder, backup, ignore=shutil.ignore_patterns(".git", ".repair", "node_modules"))
+        shutil.copytree(folder, backup, symlinks=True, ignore=shutil.ignore_patterns(".git", ".repair", "node_modules"))
         answer, left = ask(job, folder, what, given), problems()
         if answer.get("done") and not left:
             tries.pop(name)
@@ -137,7 +144,7 @@ def tick(path, ask=ask, look=look):
         # 二つの確認に落ちていても、原因はたいてい一つ。まとめて一度だけ直しに行く
         if any(times >= CONFIRM for times in failed.values()) and fix(USUAL, "確認に続けて落ちました。原因を調べて直してください。", "\n".join(f"{k}: {v}" for k, v in wrong.items())):
             failed.clear()
-        for letter in sorted(inbox.glob("*.txt")) if inbox.exists() else []:
+        for letter in sorted(inbox.glob("*.txt")) if inbox and inbox.exists() else []:
             answer = fix(letter.name, "お客さんから頼みごとが届きました。頼まれたことだけをして、返事を書いてください。", letter.read_text(encoding="utf-8"))
             if answer:
                 outbox.mkdir(exist_ok=True)

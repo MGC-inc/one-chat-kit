@@ -3,6 +3,7 @@
 
   python3 mesh.py init mini --endpoint home.example.com:51820   まとめ役になる1台を決める
   python3 mesh.py add laptop                                    つなぐ機械を足す（鍵もここで作る）
+  python3 mesh.py remove laptop                                 機械を外す（なくした、手放したとき）
   python3 mesh.py conf laptop                                   その機械に入れる設定ファイルを書き出す
   python3 mesh.py status                                        どれが起きているか
   python3 mesh.py run mini "uptime"                             離れた機械で、命令を一つ動かす
@@ -117,6 +118,7 @@ def main(argv=None):
     c = s.add_parser("init"); c.add_argument("name"); c.add_argument("--endpoint", required=True, help="外から届く住所とポート。例 home.example.com:51820"); c.add_argument("--user", default=os.environ.get("USER", ""))
     c = s.add_parser("add"); c.add_argument("name"); c.add_argument("--user", default=os.environ.get("USER", ""), help="その機械に入るときの名前")
     c = s.add_parser("conf"); c.add_argument("name"); c.add_argument("--out", default=".")
+    c = s.add_parser("remove"); c.add_argument("name")
     s.add_parser("status")
     c = s.add_parser("run"); c.add_argument("name"); c.add_argument("command")
     c = s.add_parser("always"); c.add_argument("name"); c.add_argument("command", nargs="?"); c.add_argument("--every", type=int, default=0, help="何秒おきか。書かなければ動かし続ける"); c.add_argument("--stop", action="store_true")
@@ -137,6 +139,13 @@ def main(argv=None):
         print(f"{a.name}: {mesh['devices'][a.name]['ip']}")
         if a.do == "add":
             print(f"次に: conf {a.name} と conf {mesh['hub']} を書き出し、それぞれの機械に入れ直します。")
+    elif a.do == "remove":
+        device(mesh, a.name)
+        if a.name == mesh["hub"]:
+            sys.exit("まとめ役は外せません。網ごとやめるときは README の「やめるとき」を見てください。")
+        del mesh["devices"][a.name]
+        private_write(FILE, json.dumps(mesh, indent=1))
+        print(f"{a.name} を外しました。まだつながります。次に conf {mesh['hub']} を書き出してまとめ役に入れ直すと、入れなくなります。")
     elif a.do == "conf":
         out = Path(a.out).expanduser() / f"{a.name}.conf"
         private_write(out, conf(mesh, a.name))
