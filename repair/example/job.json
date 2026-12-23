@@ -1,0 +1,12 @@
+{
+  "folder": "shop",
+  "ai": "claude",
+  "checks": [
+    { "name": "ページが作れる", "run": "python3 page.py" },
+    { "name": "営業時間が出ている", "run": "python3 page.py > /dev/null && grep -q '営業時間' index.html || { echo '営業時間がページに出ていない'; exit 1; }" }
+  ],
+  "rules": [
+    "お店の情報は hours.json にある。ページの見た目は変えない。",
+    "頼みごとをするのは「こむぎ堂」の人。返事はホームページ係から。頼まれていないことは書かない。"
+  ]
+}

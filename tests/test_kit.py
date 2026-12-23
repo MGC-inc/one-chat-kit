@@ -1,6 +1,7 @@
 import importlib.util
 import json
 import os
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -19,6 +20,7 @@ def load(path):
 
 
 guard, download, watcher = load("guards/guard.py"), load("guards/download.py"), load("watcher/watcher.py")
+repair = load("repair/repair.py")
 
 
 class Guard(unittest.TestCase):
@@ -202,6 +204,60 @@ class Leash(unittest.TestCase):
         example = KIT / "leash" / "example"
         self.assertIn("前と同じ", self.run_("test", str(example / "job.json")))
         self.assertIn("段階: 分ける", self.run_("start", str(example / "job.json"), str(example / "data.csv")))
+
+
+class Repair(unittest.TestCase):
+    """直してもらう所だけを、作りもののAIに替えて動かす"""
+
+    def setUp(self):
+        self.box = tempfile.TemporaryDirectory()
+        self.home = Path(self.box.name) / "bakery"
+        shutil.copytree(KIT / "repair/example", self.home)
+        self.job, self.hours, self.calls = self.home / "job.json", self.home / "shop/hours.json", []
+
+    def tearDown(self):
+        self.box.cleanup()
+
+    def close(self, clock):
+        self.hours.write_text(json.dumps({**json.loads(self.hours.read_text()), "close": clock}, ensure_ascii=False))
+
+    def tick(self, does=lambda: None, **answer):
+        def ask(job, folder, what, given):
+            self.calls.append(given)
+            does()
+            return {"done": True, "cause": "c", "changed": "x", "reply": "出しておきました", **answer}
+        return "\n".join(repair.tick(self.job, ask=ask))
+
+    def test_one_failure_waits_and_the_second_is_repaired(self):
+        self.assertEqual(self.tick(), "")
+        self.close("18時")
+        self.assertIn("様子を見る", self.tick())
+        self.assertEqual(self.calls, [])
+        self.assertIn("直った", self.tick(lambda: self.close("18:00")))
+        self.assertEqual(len(self.calls), 1)                 # 二つの確認に落ちていても、原因は一つ
+        self.assertEqual(self.tick(), "")
+
+    def test_the_word_of_the_ai_is_not_enough(self):
+        self.close("18時")
+        said = "\n".join(self.tick() for _ in range(8))
+        self.assertNotIn("直った", said)
+        self.assertIn("人を呼ぶ", said)
+        self.assertEqual(len(self.calls), repair.MOST)
+
+    def test_a_request_becomes_work_and_a_draft(self):
+        letter = self.home / "inbox/tanaka.txt"
+        letter.write_text("水曜日は休みます")
+        self.assertIn("返事の下書き", self.tick())
+        self.assertEqual((self.home / "outbox/tanaka.txt").read_text(), "出しておきました\n")
+        self.assertFalse(letter.exists())
+        self.assertEqual(self.tick(), "")
+
+    def test_what_only_a_person_can_do_goes_to_a_person(self):
+        (self.home / "inbox/sato.txt").write_text("広告費を増やして")
+        self.assertIn("人を呼ぶ", self.tick(done=False, needs="広告費を払う"))
+        self.tick()
+        self.assertEqual(len(self.calls), 1)
+        self.assertFalse((self.home / "outbox").exists())
 
 
 class Skills(unittest.TestCase):
