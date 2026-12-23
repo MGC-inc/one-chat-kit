@@ -119,5 +119,43 @@ class Toolbox(unittest.TestCase):
         self.assertNotIn("{kit}", out)
 
 
+class Mesh(unittest.TestCase):
+    def test_devices_get_their_own_address_and_only_the_hub_knows_everybody(self):
+        mesh = load("mesh/mesh.py")
+        keys = iter(["k1", "p1", "k2", "p2", "k3", "p3"])
+        mesh.wg = lambda *a, given=None: next(keys)
+        net = {"hub": "mini", "endpoint": "home.example.com:51820", "devices": {}}
+        for name in ("mini", "laptop", "studio"):
+            mesh.new_device(net, name, "me")
+        self.assertEqual([d["ip"] for d in net["devices"].values()], ["10.77.0.1", "10.77.0.2", "10.77.0.3"])
+        hub, laptop = mesh.conf(net, "mini"), mesh.conf(net, "laptop")
+        self.assertIn("ListenPort = 51820", hub)
+        self.assertEqual(hub.count("[Peer]"), 2)
+        self.assertEqual(laptop.count("[Peer]"), 1)
+        self.assertIn("Endpoint = home.example.com:51820", laptop)
+        self.assertNotIn("k1", laptop)                       # ほかの機械の秘密の鍵は入らない
+        for bad in ("Mini", "../x", "a b", "mini"):          # 変な名前と、同じ名前は断る
+            with self.assertRaises(SystemExit):
+                mesh.new_device(net, bad, "me")
+
+    def test_file_is_private_and_a_job_restarts(self):
+        mesh = load("mesh/mesh.py")
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "a" / "mesh.json"
+            mesh.private_write(path, "x")
+            mesh.private_write(path, "y")
+            self.assertEqual((path.stat().st_mode & 0o777, path.read_text()), (0o600, "y"))
+        self.assertTrue(mesh.job("a", "true", 0)["KeepAlive"])
+        self.assertEqual(mesh.job("a", "true", 900)["StartInterval"], 900)
+
+
+class Skills(unittest.TestCase):
+    def test_every_skill_says_when_to_use_it(self):
+        for skill in (KIT / "skills").iterdir():
+            head = (skill / "SKILL.md").read_text().split("---")[1]
+            self.assertIn(f"name: {skill.name}", head)
+            self.assertIn("description: ", head)
+
+
 if __name__ == "__main__":
     unittest.main()

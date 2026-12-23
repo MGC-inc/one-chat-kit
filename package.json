@@ -1,0 +1,12 @@
+{
+  "name": "one-chat-kit",
+  "version": "1.1.0",
+  "description": "AIと働くために使っているCLIとスキルの、小さな公開版",
+  "type": "module",
+  "bin": { "one-chat-kit": "bin/kit.mjs" },
+  "engines": { "node": ">=22" },
+  "files": ["bin", "skills"],
+  "repository": "github:MGC-inc/one-chat-kit",
+  "license": "MIT",
+  "private": true
+}

@@ -20,6 +20,7 @@ CLIは、AIが文字で呼び出す小さなプログラムのこと。あなた
 | 前にできたことを壊させないCLI | 見つけた失敗を毎回確かめる（回帰テスト）。完成と認めたファイルは、AIに書き換えさせない | [`guards/keep.py`](guards/keep.py) |
 | 検査してから受け取るCLI | GitHubのファイルを、ウイルス検査に通してから渡す | [`guards/download.py`](guards/download.py) |
 | パスワードを見せずに使うCLI | AIにも画面にも出さずに、作って、渡す（Mac） | [`passwords/`](passwords/secret.py) |
+| メッシュのCLI | 自分のパソコンどうしをつなぎ、画面のないMac miniなどに24時間の仕事を任せる | [`mesh/`](mesh/mesh.py) |
 
 それぞれ1つのファイルで、100行前後。ほかに入れるものはほとんどありません（Python 3.9以上。検査には ClamAV）。
 
@@ -64,6 +65,41 @@ python3 toolbox/toolbox.py link             # 全部のチャットに「ここ�
 ウイルス検査は `brew install clamav` のあと、`freshclam` でウイルスの一覧を取り込むと動きます。一覧がないときは、ファイルを渡しません。
 </details>
 
+## スキル
+
+スキルは、AIに渡す仕事の手順書です。入れておくと、普通の言葉で頼むだけで使われます。
+
+| スキル | すること | 場所 |
+|---|---|---|
+| `reddit-search` | Redditで、実際に使っている人の話を探して読み、機械と数字、投稿のアドレスつきで答える | [`skills/reddit-search/`](skills/reddit-search/SKILL.md) |
+
+```bash
+npx github:MGC-inc/one-chat-kit add reddit-search
+```
+
+Node.js 22以上と Google Chrome が要ります。入れたら新しいチャットを開いて、こう頼みます。
+
+> Redditで、M4のMac miniで動くAIを速くする方法を、この一か月の投稿から調べて。使った機械と数字も書いて。
+
+- 初めてのとき、Redditが「人間ですか」と確認を出すことがあります。開いた窓で、あなたが答えてください。AIは代わりに答えません。
+- 読むだけです。自分の調べもののために、人が読むくらいの速さで動きます。大量に集めるには、Redditの公式の窓口（API）が要ります。
+
+## 画面のないMac miniを、24時間の係にする
+
+私のMac miniは、画面をつないでいません。決まった時間に動く仕事だけを任せて、手元のMacBookから様子を見ています。
+
+```bash
+brew install wireguard-tools
+python3 mesh/mesh.py init mini --endpoint home.example.com:51820   # まとめ役にする1台。住所は自分のものに
+python3 mesh/mesh.py add laptop                                    # つなぐ機械を足す
+python3 mesh/mesh.py conf laptop                                   # その機械のWireGuardに入れる設定を書き出す
+python3 mesh/mesh.py status                                        # どれが起きているか
+python3 mesh/mesh.py run mini "uptime"                             # 離れた機械で命令を動かす
+python3 mesh/mesh.py always backup "python3 ~/backup.py" --every 900   # 15分おきに動かし続ける（Mac）
+```
+
+外から届くように、まとめ役のあるルーターで、使うポート（例では51820のUDP）を開ける必要があります。ノートパソコンどうしのように、まとめ役を通って話す機械があるときは、まとめ役で通信の中継も許可します（Macなら `sudo sysctl -w net.inet.ip.forwarding=1`）。よく分からないときは、Claude Codeに「この手順を読んで、何を変えるかを先に説明して」と頼んでください。鍵の入った `mesh.json` と `.conf` は、人に渡したりGitHubに上げたりしないでください。
+
 ## 使ってみて分かったこと
 
 **一度、最後まで成功させる。** 見返せる成功が1つあれば、次からは「あれと同じ感じで」が通じます。逆に、成功がないうちは、どんなに検索できても近道はありません。
@@ -105,4 +141,4 @@ python3 -m unittest tests.test_kit
 
 ---
 
-**In English:** small, readable versions of the command-line tools behind a "one chat does everything" setup for Claude Code and Codex: search past conversations, one-page expert agents, a shared tool list that stays out of your context until needed, a watcher that nudges the agent when it stops early, guards you configure yourself, scanned GitHub downloads, and passwords the AI never sees. Comments are in Japanese. MIT license.
+**In English:** small, readable versions of the command-line tools behind a "one chat does everything" setup for Claude Code and Codex: search past conversations, one-page expert agents, a shared tool list that stays out of your context until needed, a watcher that nudges the agent when it stops early, guards you configure yourself, scanned GitHub downloads, passwords the AI never sees, a small WireGuard mesh for a headless Mac mini, and a skill that reads Reddit (`npx github:MGC-inc/one-chat-kit add reddit-search`). Comments are in Japanese. MIT license.
