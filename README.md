@@ -12,6 +12,7 @@ CLIは、AIが文字で呼び出す小さなプログラムのこと。あなた
 
 | CLI | すること | 場所 |
 |---|---|---|
+| はじめてのCLI | スクリプト、CLI、MCPを、同じ小さな仕事で見くらべる。CLAUDE.md の重ね方も | [`first-cli/`](first-cli/README.md) |
 | 過去の会話を検索するCLI | Claude と Codex の会話から、前のやり方や決めたことを探す | [`recall/`](recall/recall.py) |
 | 専門の担当AIを作るCLI | 説明書1枚で担当AIを作り、いつものチャットから呼び出す | [`experts/`](experts/expert.py) |
 | CLIの一覧を全部のチャットにつなぐCLI | 一覧は1か所。AIは必要なときだけ探す。説明の重さも量れる | [`toolbox/`](toolbox/toolbox.py) |
