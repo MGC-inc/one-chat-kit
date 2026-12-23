@@ -29,6 +29,7 @@ def load(name):
 
 with mock.patch.dict(os.environ, KIT_ENV):
     sys.path.insert(0, str(REPAIR))
+    sys.modules.pop("helper", None)   # another test file may have loaded it with the real folders
     import helper  # noqa: E402
     w, sites, recheck, repair = load("watch"), load("sites"), load("recheck"), load("repair")
 

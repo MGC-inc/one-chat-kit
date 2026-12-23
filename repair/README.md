@@ -10,7 +10,7 @@
 きっかけは二つあります。
 
 - **確認に二回続けて落ちた。** ページが開かない、出るはずの言葉がない、など。一回だけの失敗は、たいてい通信の揺れなので見送ります
-- **お客さんの頼みごとが届いた。** `inbox` フォルダに `.txt` で置かれたら始めます。はじめは切ってあり、`job.json` に `"inbox": "inbox"` と書くと入ります（パン屋の例では入っています）
+- **お客さんの頼みごとが届いた。** `inbox` フォルダに `.txt` で置かれたら始めます。はじめは切ってあり、`job.json` に `"inbox": "inbox"` と書くと入ります（プールの例では入っています）
 
 ## 要るもの
 
@@ -20,22 +20,22 @@
 
 ## まず、例を動かす
 
-架空のパン屋「こむぎ堂」のページが入っています。あなたは、そのページを預かっているホームページ係です。Claude Code か Codex に、こう頼んでください。
+架空の「みずべ市民プール」のページが入っています。あなたは、そのページを預かっているホームページ係です。Claude Code か Codex に、こう頼んでください。
 
-> https://github.com/MGC-inc/one-chat-kit の repair を読んで、パン屋の例を動かして見せて。閉店時間を「18時」に書き換えて壊してから、直るところまで。そのあと、お客さん役の頼みごとも一つ試して。
+> https://github.com/MGC-inc/one-chat-kit の repair を読んで、プールの例を動かして見せて。閉まる時間を「18時」に書き換えて壊してから、直るところまで。そのあと、お客さん役の頼みごとも一つ試して。
 
 <details>
 <summary>自分で打つ場合</summary>
 
 ```bash
-cp -r repair/example ~/bakery
-python3 repair/repair.py check ~/bakery/job.json          # 全部よし
+cp -r repair/example ~/pool
+python3 repair/repair.py check ~/pool/job.json          # 全部よし
 # hours.json の "18:00" を "18時" に書き換える。人がよくやる直し方で、ページが作れなくなる
-python3 repair/repair.py tick ~/bakery/job.json           # 一回目は様子を見る
-python3 repair/repair.py tick ~/bakery/job.json           # 二回目で直しに行く
-echo "来週の水曜日は臨時休業にします。ページに出しておいてください。こむぎ堂 田中" > ~/bakery/inbox/tanaka.txt
-python3 repair/repair.py tick ~/bakery/job.json           # 直して、outbox に返事の下書きを置く
-python3 repair/repair.py log ~/bakery/job.json
+python3 repair/repair.py tick ~/pool/job.json           # 一回目は様子を見る
+python3 repair/repair.py tick ~/pool/job.json           # 二回目で直しに行く
+echo "来週の水曜日は、水を入れ替えるので休みます。ページに出しておいてください。みずべ市民プール 田中" > ~/pool/inbox/tanaka.txt
+python3 repair/repair.py tick ~/pool/job.json           # 直して、outbox に返事の下書きを置く
+python3 repair/repair.py log ~/pool/job.json
 ```
 </details>
 

@@ -5,5 +5,5 @@
 import csv
 from pathlib import Path
 
-for row in csv.DictReader((Path(__file__).parent / "bakery/stock.csv").open(encoding="utf-8")):
-    print(f"{row['パン']} 残り{row['残り']}個")
+for row in csv.DictReader((Path(__file__).parent / "aquarium/stock.csv").open(encoding="utf-8")):
+    print(f"{row['えさ']} 残り{row['残り']}キロ")

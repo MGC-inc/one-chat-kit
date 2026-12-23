@@ -20,7 +20,7 @@ def load(path):
 
 
 guard, download, watcher = load("guards/guard.py"), load("guards/download.py"), load("watcher/watcher.py")
-repair, bread = load("repair/repair.py"), load("first-cli/2-bread.py")
+repair, feed = load("repair/repair.py"), load("first-cli/2-feed.py")
 
 
 class Guard(unittest.TestCase):
@@ -211,9 +211,9 @@ class Repair(unittest.TestCase):
 
     def setUp(self):
         self.box = tempfile.TemporaryDirectory()
-        self.home = Path(self.box.name) / "bakery"
+        self.home = Path(self.box.name) / "pool"
         shutil.copytree(KIT / "repair/example", self.home)
-        self.job, self.hours, self.calls = self.home / "job.json", self.home / "shop/hours.json", []
+        self.job, self.hours, self.calls = self.home / "job.json", self.home / "pool/hours.json", []
 
     def tearDown(self):
         self.box.cleanup()
@@ -261,25 +261,25 @@ class Repair(unittest.TestCase):
 
 
 class FirstCli(unittest.TestCase):
-    def test_sold_takes_the_number_away_and_a_mistake_says_what_to_do(self):
+    def test_fed_takes_the_amount_away_and_a_mistake_says_what_to_do(self):
         with tempfile.TemporaryDirectory() as box:
             file = Path(box) / "stock.csv"
-            shutil.copy(KIT / "first-cli/bakery/stock.csv", file)
-            self.assertEqual(bread.sold("あんぱん", 3, file), 27)
-            self.assertEqual(bread.read(file)[1]["残り"], 27)
-            for name, count, words in (("あんバン", 1, "あんぱん"), ("クロワッサン", 9, "1から4"), ("カレーパン", 1, "売り切れ")):
+            shutil.copy(KIT / "first-cli/aquarium/stock.csv", file)
+            self.assertEqual(feed.fed("イカ", 3, file), 27)
+            self.assertEqual(feed.read(file)[1]["残り"], 27)
+            for name, count, words in (("いか", 1, "イカ"), ("オキアミ", 9, "1から4"), ("キャベツ", 1, "もうありません")):
                 with self.assertRaisesRegex(ValueError, words):
-                    bread.sold(name, count, file)
-        self.assertEqual([r["パン"] for r in bread.low(bread.read())], ["食パン", "クロワッサン", "カレーパン"])
+                    feed.fed(name, count, file)
+        self.assertEqual([r["えさ"] for r in feed.low(feed.read())], ["アジ", "オキアミ", "キャベツ"])
 
     def test_the_mcp_answers_a_whole_conversation(self):
         asked = [{"id": 1, "method": "initialize", "params": {"protocolVersion": "2025-06-18"}}, {"method": "notifications/initialized"}, {"id": 2, "method": "tools/list"},
-                 {"id": 3, "method": "tools/call", "params": {"name": "how_many_to_bake", "arguments": {"bread": "クロワッサン"}}},
-                 {"id": 4, "method": "tools/call", "params": {"name": "how_many_to_bake", "arguments": {"bread": "ピザ"}}}, {"id": 5, "method": "nothing"}]
+                 {"id": 3, "method": "tools/call", "params": {"name": "how_much_to_order", "arguments": {"feed": "オキアミ"}}},
+                 {"id": 4, "method": "tools/call", "params": {"name": "how_much_to_order", "arguments": {"feed": "ピザ"}}}, {"id": 5, "method": "nothing"}]
         done = subprocess.run([sys.executable, KIT / "first-cli/3-mcp.py"], input="\n".join(json.dumps({"jsonrpc": "2.0", **a}) for a in asked), capture_output=True, text=True)
-        first, tools, bake, wrong, unknown = [json.loads(line) for line in done.stdout.splitlines()]
+        first, tools, order, wrong, unknown = [json.loads(line) for line in done.stdout.splitlines()]
         self.assertEqual(len(tools["result"]["tools"]), 2)
-        self.assertEqual(bake["result"]["content"][0]["text"], "18個")
+        self.assertEqual(order["result"]["content"][0]["text"], "18キロ")
         self.assertTrue(wrong["result"]["isError"])
         self.assertIn("error", unknown)
 
