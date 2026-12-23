@@ -1,0 +1,17 @@
+{
+  "name": "3d-site",
+  "private": true,
+  "version": "1.0.0",
+  "type": "module",
+  "scripts": {
+    "dev": "vite --open",
+    "build": "vite build",
+    "preview": "vite preview",
+    "pack-model": "node scripts/pack.mjs"
+  },
+  "dependencies": { "three": "0.187.0" },
+  "devDependencies": {
+    "@gltf-transform/cli": "4.5.1",
+    "vite": "6.4.6"
+  }
+}

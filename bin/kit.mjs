@@ -23,10 +23,10 @@ if (command === 'add' && skills.includes(name)) {
 } else if (command === 'list') {
   // the tools, from the table in the README, which npm always brings along
   const readme = fs.readFileSync(path.join(from, '..', 'README.md'), 'utf8');
-  const tools = [...readme.matchAll(/^\| ([^|]*CLI[^|]*) \| ([^|]+) \| \[`([^`]+)`\]/gm)];
-  console.log('CLI（AIが使う小さなプログラム）\n');
+  const tools = [...readme.split('## スキル')[0].matchAll(/^\| ([^|]+) \| ([^|]+) \| \[`([^`]+)`\]/gm)];
+  console.log('CLI（AIが使う小さなプログラム）と、ひな形\n');
   for (const [, tool, what, where] of tools) console.log(`・${tool}（${where}）\n  ${what}`);
-  console.log(`\n使うには、Claude Code か Codex にこう頼みます。\n  https://github.com/MGC-inc/one-chat-kit を読んで、「${tools[1][1]}」を使えるようにして。何を変えるかを先に説明して。\n`);
+  console.log(`\n使うには、Claude Code か Codex にこう頼みます。\n  https://github.com/MGC-inc/one-chat-kit を読んで、「${tools.find(t => t[3] === 'recall/')[1]}」を使えるようにして。何を変えるかを先に説明して。\n`);
   console.log('スキル（AIに渡す手順書。1行で入ります）\n');
   for (const skill of skills) console.log(`・${skill}\n  ${about(skill)}\n  入れる: npx github:MGC-inc/one-chat-kit add ${skill}`);
 } else {
