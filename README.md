@@ -18,6 +18,7 @@ CLIは、AIが文字で呼び出す小さなプログラムのこと。あなた
 | 見守りCLI | AIが途中で止まったり、それたりしたら、別のAIが一言かける | [`watcher/`](watcher/watcher.py) |
 | 止める場所を自分で決めるCLI | パソコンを丸ごと消すような命令と、触らせないフォルダを止める | [`guards/guard.py`](guards/guard.py) |
 | 前にできたことを壊させないCLI | 見つけた失敗を毎回確かめる（回帰テスト）。完成と認めたファイルは、AIに書き換えさせない | [`guards/keep.py`](guards/keep.py) |
+| AIに仕事を一束ずつ渡すCLI | 何百件、何千件の仕分けを、一つのAIに続けてやってもらう。順番と決まりはCLIが持つ。架空のパン屋の例つき | [`leash/`](leash/README.md) |
 | 検査してから受け取るCLI | GitHubのファイルを、ウイルス検査に通してから渡す | [`guards/download.py`](guards/download.py) |
 | パスワードを見せずに使うCLI | AIにも画面にも出さずに、作って、渡す（Mac） | [`passwords/`](passwords/secret.py) |
 | メッシュのCLI | 自分のパソコンどうしをつなぎ、画面のないMac miniなどに24時間の仕事を任せる | [`mesh/`](mesh/mesh.py) |

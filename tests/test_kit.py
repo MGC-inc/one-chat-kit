@@ -149,6 +149,61 @@ class Mesh(unittest.TestCase):
         self.assertEqual(mesh.job("a", "true", 900)["StartInterval"], 900)
 
 
+class Leash(unittest.TestCase):
+    """AIの代わりに決まった答えを返して、道から外れられないことを確かめる"""
+    def setUp(self):
+        self.leash, self.back, self.folder = load("leash/leash.py"), os.getcwd(), tempfile.TemporaryDirectory()
+        os.chdir(self.folder.name)
+        self.job = {"question": "用件は？", "choices": {"変更": "", "質問": ""}, "batch": 2, "check_share": 1, "rules": [{"match": "営業時間", "answer": "質問"}],
+                    "tests": [{"text": "営業時間は？", "screen": "質問"}, {"text": "変えたい", "screen": None}]}
+        Path("job.json").write_text(json.dumps(self.job, ensure_ascii=False), encoding="utf-8")
+        Path("data.csv").write_text("text\n一\n二\n三\n営業時間は？\n一\n", encoding="utf-8")
+
+    def tearDown(self):
+        os.chdir(self.back)
+        self.folder.cleanup()
+
+    def run_(self, *args):
+        return self.leash.main(list(args))
+
+    def refused(self, *args):
+        with self.assertRaises(self.leash.No) as caught:
+            self.run_(*args)
+        return str(caught.exception)
+
+    def test_the_whole_way(self):
+        self.assertIn("残り 3件", self.run_("start", "job.json", "data.csv"))      # 同じ文と、ふるいで決まる文は渡さない
+        self.assertIn("前の仕事", self.refused("start", "job.json", "data.csv"))
+        self.assertIn("next で", self.refused("save", "--as", "a", "1=変更"))
+        self.assertIn("## 答えてよい言葉", self.run_("next", "--as", "a"))
+        self.assertIn("答えのない", self.refused("save", "--as", "a", "1=変更"))
+        self.assertIn("使えません", self.refused("save", "--as", "a", "1=変更", "2=たぶん変更"))
+        self.assertIn("渡した一束に", self.refused("save", "--as", "a", "1=変更", "3=変更"))
+        self.assertIn("一束を持って", self.refused("next", "--as", "b"))
+        self.assertIn("次にすること: next --as a", self.run_("save", "--as", "a", "1=変更", "2=質問"))
+        self.assertNotIn("## 答えてよい言葉", self.run_("next", "--as", "a"))       # 長い説明は一回だけ
+        self.assertIn("ここで全部終わり", self.run_("save", "--as", "a", "3=変更"))
+        self.assertIn("別のAI", self.refused("next", "--as", "a"))                   # 分けた人は見直せない
+        self.assertNotIn("変更\n", self.run_("next", "--as", "b").split("## この一束")[1])
+        self.run_("save", "--as", "b", "1=変更", "2=変更")
+        self.run_("next", "--as", "b")
+        self.assertIn("全部終わりました", self.run_("save", "--as", "b", "3=変更"))
+        self.assertIn("人が決めるもの 1件", self.run_("status"))
+        result = Path(".leash/result.csv").read_text(encoding="utf-8-sig").splitlines()
+        self.assertEqual(result[1:], ["1,一,変更,a,,", "2,二,（人が決める）,a,質問,変更", "3,三,変更,a,,", "4,営業時間は？,質問,ふるい,,", "5,一,変更,ふるい,,"])
+
+    def test_a_changed_screen_is_noticed(self):
+        self.assertIn("2件とも", self.run_("test", "job.json"))
+        self.job["rules"][0]["match"] = "変え"
+        Path("job.json").write_text(json.dumps(self.job, ensure_ascii=False), encoding="utf-8")
+        self.assertIn("できなくなって", self.refused("test", "job.json"))
+
+    def test_the_example_runs(self):
+        example = KIT / "leash" / "example"
+        self.assertIn("前と同じ", self.run_("test", str(example / "job.json")))
+        self.assertIn("段階: 分ける", self.run_("start", str(example / "job.json"), str(example / "data.csv")))
+
+
 class Skills(unittest.TestCase):
     def test_every_skill_says_when_to_use_it(self):
         for skill in (KIT / "skills").iterdir():
