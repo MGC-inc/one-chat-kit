@@ -1,0 +1,156 @@
+#!/usr/bin/env python3
+"""one-chat-kit: run a Claude/Codex hook command as an agy (Antigravity CLI) hook.
+
+Usage (written into ~/.gemini/config/hooks.json by toolbox/account_hooks.py):
+    agy-hook-adapter --event <ClaudeEvent> -- <original hook command ...>
+
+agy sends camelCase JSON on stdin and reads protojson on stdout (strict: unknown keys make the whole output
+invalid and agy then ignores it). Claude hooks expect snake_case input and answer with hookSpecificOutput /
+exit code 2. This adapter converts both ways.
+
+  --event UserPromptSubmit  agy PreInvocation, only when invocationNum == 0 (first model call of a user turn).
+                            prompt = lastUserInput. Context -> injectSteps systemMessage; block -> errorMessage
+                            + terminationBehavior terminate.
+  --event SessionStart      agy SessionStart. Context -> injectSteps systemMessage.
+  --event Stop              agy Stop. Claude block/continue -> {"decision": "continue", "reason": ...}.
+  --event PreToolUse        agy PreToolUse (run_command is presented as Bash with tool_input.command).
+                            deny / block / exit 2 -> {"decision": "deny", "reason": ...}; ask -> "ask".
+  --event PostToolUse       agy PostToolUse (same tool mapping); output ignored.
+
+Never blocks on its own failure: any error prints {} and exits 0 (agy hooks fail open anyway).
+agy facts verified on agy 1.5.30 (2026-12-17) from the embedded hooks.md and a payload dump.
+"""
+import json
+import subprocess
+import sys
+
+TIMEOUT_S = 25
+SHELL_TOOLS = {"run_command"}
+
+
+def claude_payload(event, agy):
+    out = {
+        "session_id": agy.get("conversationId") or "",
+        "transcript_path": agy.get("transcriptPath") or "",
+        "cwd": agy.get("cwd") or (agy.get("workspacePaths") or [""])[0],
+        "hook_event_name": event,
+        "model": agy.get("modelName") or "",
+        "agy": True,
+    }
+    if event == "UserPromptSubmit":
+        out["prompt"] = agy.get("lastUserInput") or ""
+    elif event == "SessionStart":
+        out["source"] = "startup"
+    elif event == "Stop":
+        out["stop_hook_active"] = bool(agy.get("continuationActive"))
+    elif event in ("PreToolUse", "PostToolUse"):
+        call = agy.get("toolCall") or {}
+        args = call.get("args") or {}
+        name = call.get("name") or ""
+        if name in SHELL_TOOLS:
+            out["tool_name"] = "Bash"
+            out["tool_input"] = {"command": args.get("CommandLine") or "", "description": args.get("toolSummary") or ""}
+        else:
+            out["tool_name"] = name
+            out["tool_input"] = args
+        out["tool_use_id"] = call.get("id") or ""
+        if event == "PostToolUse":
+            out["tool_response"] = {"output": agy.get("result") or "", "error": agy.get("error") or ""}
+    return out
+
+
+def parse(stdout):
+    """Return (dict, plain_text). Claude hooks print JSON, or plain text meaning context."""
+    text = (stdout or "").strip()
+    if not text:
+        return {}, ""
+    try:
+        data = json.loads(text)
+    except ValueError:
+        return {}, text
+    return (data if isinstance(data, dict) else {}), ""
+
+
+def context_of(data, plain):
+    specific = data.get("hookSpecificOutput") or {}
+    parts = [specific.get("additionalContext") or "", data.get("additionalContext") or "", plain]
+    return "\n".join(p for p in parts if p).strip()
+
+
+def block_reason(data, code, stderr):
+    specific = data.get("hookSpecificOutput") or {}
+    if specific.get("permissionDecision") in ("deny", "ask") or data.get("decision") in ("block", "deny"):
+        verdict = "ask" if specific.get("permissionDecision") == "ask" else "deny"
+        reason = (specific.get("permissionDecisionReason") or data.get("reason") or stderr or "blocked by hook").strip()
+        return verdict, reason
+    if data.get("continue") is False:
+        return "deny", (data.get("stopReason") or data.get("reason") or stderr or "blocked by hook").strip()
+    if code == 2:
+        return "deny", (stderr or "blocked by hook").strip()
+    return None, ""
+
+
+def message(text):
+    return {"systemMessage": {"systemMessage": text}}
+
+
+def convert(event, agy, data, plain, code, stderr):
+    verdict, reason = block_reason(data, code, stderr)
+    context = context_of(data, plain)
+    if event == "UserPromptSubmit":
+        steps = []
+        if context:
+            steps.append(message(context))
+        if verdict == "deny":
+            steps.append({"errorMessage": {"userMessage": reason}})
+            return {"injectSteps": steps, "terminationBehavior": "terminate"}
+        return {"injectSteps": steps} if steps else {}
+    if event == "SessionStart":
+        return {"injectSteps": [message(context)]} if context else {}
+    if event == "Stop":
+        if data.get("decision") == "block" and not agy.get("continuationActive"):
+            return {"decision": "continue", "reason": data.get("reason") or "A hook asked the agent to continue."}
+        return {}
+    if event == "PreToolUse":
+        if verdict:
+            return {"decision": verdict, "reason": reason}
+        return {}
+    return {}
+
+
+def main(argv):
+    if len(argv) < 4 or argv[1] != "--event" or "--" not in argv[3:]:
+        sys.stderr.write("usage: agy-hook-adapter --event <ClaudeEvent> -- <command ...>\n")
+        print("{}")
+        return 0
+    event = argv[2]
+    command = argv[argv.index("--", 3) + 1:]
+    try:
+        agy = json.load(sys.stdin)
+    except ValueError:
+        print("{}")
+        return 0
+    try:
+        # A model call happens after every tool result; only the first one of a turn is a user prompt.
+        if event == "UserPromptSubmit" and agy.get("invocationNum", 0) != 0:
+            print("{}")
+            return 0
+        if event in ("PreToolUse", "PostToolUse") and not agy.get("toolCall"):
+            print("{}")
+            return 0
+        shell = len(command) == 1
+        run = subprocess.run(command[0] if shell else command, shell=shell, input=json.dumps(claude_payload(event, agy)),
+                             capture_output=True, text=True, timeout=TIMEOUT_S, cwd=agy.get("cwd") or None)
+        data, plain = parse(run.stdout)
+        print(json.dumps(convert(event, agy, data, plain, run.returncode, run.stderr), ensure_ascii=False))
+    except subprocess.TimeoutExpired:
+        sys.stderr.write("agy-hook-adapter: wrapped hook timed out\n")
+        print("{}")
+    except Exception as exc:  # fail open, like agy itself
+        sys.stderr.write(f"agy-hook-adapter: {exc!r}\n")
+        print("{}")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv))

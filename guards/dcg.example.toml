@@ -1,0 +1,12 @@
+# destructive_command_guard（dcg）の、はじめの設定。置く場所: ~/.config/dcg/config.toml
+# dcg は Jeffrey Emanuel さんが作って公開しているものです: https://github.com/Dicklesworthstone/destructive_command_guard
+
+[general]
+# パソコンが混んでいるときに、時間切れで素通りしないように長めにする（ミリ秒）
+hook_timeout_ms = 4000
+# 新しい版は、自分で中身を見てから入れる
+check_updates = false
+
+[packs]
+# 使っているものだけ足す。一覧は dcg packs で見られる
+# enabled = ["database.postgresql", "containers.docker"]
