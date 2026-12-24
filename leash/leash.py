@@ -1,11 +1,11 @@
 #!/usr/bin/env python3
-"""AIに仕事を一束ずつ渡すCLI（ひも役）
+"""AIに仕事を少しずつ渡すCLI（手綱を握る役）
 
 何百件、何千件もの「読まないと決められない仕事」を、一つのAIに続けてやってもらうためのもの。
-順番、分かれ道、答えてよい言葉はこのプログラムが持つ。AIは、渡された一束を読んで答えるだけ。
+順番、分かれ道、答えてよい言葉はこのプログラムが持つ。AIは、渡された分を読んで答えるだけ。
 
   start  <job.json> <data.csv>   粗いふるいにかけて、仕事を始める（ここではAIを使わない）
-  next   --as <名前>             次の一束と、その段階で要る説明だけを出す
+  next   --as <名前>             次の数件と、その段階で要る説明だけを出す
   save   --as <名前> 3=変更 …    答えを受け取る。決まりに合わなければ、理由を言って受け取らない
   status                         いまどの段階か、あと何件か
   test   <job.json>              決まりが壊れていないかを、答えの分かっている例で確かめる（回帰テスト）
@@ -114,7 +114,7 @@ def next_batch(state, who):
     if state['stage'] == 'check' and who in {x['by'] for x in state['items'].values()}:
         raise No('見直しは、分けた人とは別のAIがします。新しいチャットで、違う名前を使ってください')
     if state['batch'] and state['holder'] != who:
-        raise No(f'いまは {state["holder"]} が一束を持っています')
+        raise No(f'いまは {state["holder"]} が、いまの分を受け取っています')
     state['batch'] = state['batch'] or left(state)[:int(state['job'].get('batch', 20))]
     state['holder'] = who
     job = state['job']
@@ -130,7 +130,7 @@ def next_batch(state, who):
     else:
         lines += ['決めることは前と同じ。答えてよい言葉: ' + ' / '.join(job['choices'])]
     state['told'][key] = state['told'].get(key, 0) + 1
-    lines += ['', '## この一束']
+    lines += ['', '## 今回の分']
     lines += [f'{i}: {state["items"][i]["text"]}' for i in state['batch']]
     lines += ['', '## 返し方', f'save --as {who} ' + ' '.join(f'{i}=…' for i in state['batch'][:3]) + (' …（全部）' if len(state['batch']) > 3 else '')]
     return '\n'.join(lines)
@@ -138,14 +138,14 @@ def next_batch(state, who):
 
 def save_batch(state, who, pairs):
     if not state['batch'] or state['holder'] != who:
-        raise No('先に next で一束を受け取ってください')
+        raise No('先に next で次の分を受け取ってください')
     answers = {}
     for pair in pairs:
         i, eq, answer = pair.partition('=')
         if not eq:
             raise No(f'「{pair}」は 番号=答え の形ではありません')
         if i not in state['batch']:
-            raise No(f'{i} は、渡した一束にありません')
+            raise No(f'{i} は、今回渡した分にありません')
         if answer not in state['job']['choices']:
             raise No(f'{i} の「{answer}」は使えません。使えるのは: {" / ".join(state["job"]["choices"])}')
         if i in answers:
@@ -153,7 +153,7 @@ def save_batch(state, who, pairs):
         answers[i] = answer
     lost = [i for i in state['batch'] if i not in answers]
     if lost:
-        raise No(f'答えのないものがあります: {", ".join(lost)}。一束ぶん、まとめて返してください')
+        raise No(f'答えのないものがあります: {", ".join(lost)}。今回の分を、まとめて返してください')
     for i, answer in answers.items():
         if state['stage'] == 'sort':
             state['items'][i].update(answer=answer, by=who)
@@ -166,7 +166,7 @@ def save_batch(state, who, pairs):
 def what_next(state, who, stage):
     """次にすることを、いつもこちらから言う。AIに考えさせると、途中でやめたり、違うことを始めたりする"""
     if state['stage'] == stage:
-        return f'次にすること: next --as {who} で、続きの一束を受け取る（残り {len(left(state))}件）'
+        return f'次にすること: next --as {who} で、続きを受け取る（残り {len(left(state))}件）'
     if state['stage'] == 'check':
         return 'あなたの仕事は、ここで全部終わりです。見直しは別のAIがします。'
     return '全部終わりました。結果: .leash/result.csv'

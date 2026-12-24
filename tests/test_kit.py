@@ -180,13 +180,13 @@ class Leash(unittest.TestCase):
         self.assertIn("## 答えてよい言葉", self.run_("next", "--as", "a"))
         self.assertIn("答えのない", self.refused("save", "--as", "a", "1=変更"))
         self.assertIn("使えません", self.refused("save", "--as", "a", "1=変更", "2=たぶん変更"))
-        self.assertIn("渡した一束に", self.refused("save", "--as", "a", "1=変更", "3=変更"))
-        self.assertIn("一束を持って", self.refused("next", "--as", "b"))
+        self.assertIn("今回渡した分に", self.refused("save", "--as", "a", "1=変更", "3=変更"))
+        self.assertIn("いまの分を受け取って", self.refused("next", "--as", "b"))
         self.assertIn("次にすること: next --as a", self.run_("save", "--as", "a", "1=変更", "2=質問"))
         self.assertNotIn("## 答えてよい言葉", self.run_("next", "--as", "a"))       # 長い説明は一回だけ
         self.assertIn("ここで全部終わり", self.run_("save", "--as", "a", "3=変更"))
         self.assertIn("別のAI", self.refused("next", "--as", "a"))                   # 分けた人は見直せない
-        self.assertNotIn("変更\n", self.run_("next", "--as", "b").split("## この一束")[1])
+        self.assertNotIn("変更\n", self.run_("next", "--as", "b").split("## 今回の分")[1])
         self.run_("save", "--as", "b", "1=変更", "2=変更")
         self.run_("next", "--as", "b")
         self.assertIn("全部終わりました", self.run_("save", "--as", "b", "3=変更"))
