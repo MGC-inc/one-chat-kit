@@ -137,6 +137,8 @@ def next_batch(state, who):
 
 
 def save_batch(state, who, pairs):
+    if pairs[:2] == ['save', '--as']:   # スクリプトから頼むと、AIは「返し方」の命令ごと写して返すことがある
+        pairs = pairs[3:]
     if not state['batch'] or state['holder'] != who:
         raise No('先に next で次の分を受け取ってください')
     answers = {}

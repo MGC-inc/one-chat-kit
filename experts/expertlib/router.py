@@ -1,10 +1,11 @@
-"""Runs a prompt on your own `claude` or `codex` login. Nothing here talks to any other service.
+"""Runs a prompt on your own `claude` or `codex` login, or on an AI on your own computer (`local:<model>`). Nothing here talks to any other service.
 
 A mode (fast, proper, deep ...) is a list of routes tried in order; see settings.py to change it. A login that is not
 installed is skipped, and one that just hit its limit is left alone for ten minutes.
 """
 from __future__ import annotations
 
+import base64
 import datetime as dt
 import hashlib
 import json
@@ -15,6 +16,8 @@ import subprocess
 import sys
 import tempfile
 import time
+import urllib.error
+import urllib.request
 import uuid
 from dataclasses import dataclass
 from pathlib import Path
@@ -24,7 +27,7 @@ from . import settings
 
 CLAUDE_BIN = os.environ.get("ONE_CHAT_CLAUDE_BIN") or shutil.which("claude") or "claude"
 CODEX_BIN = os.environ.get("ONE_CHAT_CODEX_BIN") or shutil.which("codex") or "codex"
-PROVIDERS = ("claude", "codex")
+PROVIDERS = ("claude", "codex", "local")
 MODE_CANDIDATES = settings.modes()
 HEALTH_FILE = settings.EXPERT_DATA / "login-health.json"
 HEAVY_LEDGER = settings.EXPERT_DATA / "heavy-calls.jsonl"
@@ -318,7 +321,7 @@ def heavy_repeat_refusal(candidate: Candidate, prompt: str, resumed: bool) -> Op
             "ONE_CHAT_HEAVY_REPEAT_OK=\"<reason>\".")
 
 
-def codex_run(prompt: str, candidate: Candidate, cwd: Path, timeout: int, write: bool = False, web: bool = False, env_extra: Optional[Dict[str, str]] = None, tee_dir: Optional[Path] = None) -> AttemptResult:
+def codex_run(prompt: str, candidate: Candidate, cwd: Path, timeout: int, write: bool = False, web: bool = False, env_extra: Optional[Dict[str, str]] = None, tee_dir: Optional[Path] = None, images: Optional[Sequence[Dict[str, Any]]] = None) -> AttemptResult:
     review_prompt = (env_extra or {}).get("ONE_CHAT_REVIEWER_PROMPT")
     session = reviewer_session(env_extra, "codex")
     refusal = heavy_repeat_refusal(candidate, prompt, resumed=bool(session))
@@ -353,6 +356,13 @@ def codex_run(prompt: str, candidate: Candidate, cwd: Path, timeout: int, write:
     args += ["--output-last-message", str(final_path)]
     if candidate.model and candidate.model not in {"default", "codex-default"}:
         args.extend(["--model", candidate.model])
+    schema_file = (env_extra or {}).get("ONE_CHAT_SCHEMA_FILE")
+    if schema_file:
+        args += ["--output-schema", schema_file]
+    for image in images or []:
+        args += ["--image", image["path"]]
+    if images:
+        args.append("--")   # --image takes any number of files, so the prompt has to be set apart
     if session:
         args.append(session)
     args.append(review_prompt if session and review_prompt is not None else prompt)
@@ -366,6 +376,11 @@ def codex_run(prompt: str, candidate: Candidate, cwd: Path, timeout: int, write:
         pass
     category = None if result.code == 0 else classify_error(result.stderr, result.stdout)
     metadata: Dict[str, Any] = {"command": args[:2]}
+    if schema_file and result.code == 0:
+        try:
+            metadata["structured_output"] = json.loads(output_text)
+        except ValueError:
+            pass
     if review_prompt is not None:
         for line in result.stdout.splitlines():
             try:
@@ -420,7 +435,7 @@ def claude_lean_requested(env_extra: Optional[Dict[str, str]] = None) -> bool:
     return value.strip().lower() in ("1", "true", "yes")
 
 
-def claude_lean_args(write: bool, web: bool, *, keep_session: bool = False) -> List[str]:
+def claude_lean_args(write: bool, web: bool, scoped: Optional[List[str]] = None, *, keep_session: bool = False) -> List[str]:
     args = list(CLAUDE_LEAN_ARGS)
     if keep_session or os.environ.get("ONE_CHAT_KEEP_SESSION") == "1":
         args.remove("--no-session-persistence")
@@ -432,10 +447,86 @@ def claude_lean_args(write: bool, web: bool, *, keep_session: bool = False) -> L
             args += ["--tools", *tools]
     elif web:
         args += ["--tools", "WebSearch", "WebFetch"]
+    elif scoped:
+        args += scoped
     else:
         args += ["--tools", ""]
     system = CLAUDE_LEAN_SYSTEM + (" Use web search when the task needs live information." if web else "")
     return args + ["--system-prompt", system]
+
+
+# "It may read this folder and run this one command, nothing else." Claude only: Codex has no rule per folder or per command
+# (its read-only sandbox reads the whole disk), so a Codex run with a scope gets no tools at all.
+# - your own settings may allow reading everywhere, so they are left out (--setting-sources "");
+# - the working folder can always be read, so the run is moved to the first allowed folder, or to an empty one;
+# - --permission-mode dontAsk refuses every call that no rule allows.
+ALLOW_CMD_PATTERN = re.compile(r"^[A-Za-z0-9_][A-Za-z0-9_.+/-]*$")
+
+
+def scope_requested(env_extra: Optional[Dict[str, str]] = None) -> Dict[str, List[str]]:
+    out: Dict[str, List[str]] = {"read_dirs": [], "commands": []}
+    for key, var in (("read_dirs", "ONE_CHAT_ALLOW_READ"), ("commands", "ONE_CHAT_ALLOW_CMD")):
+        try:
+            value = json.loads((env_extra or {}).get(var) or "[]")
+        except ValueError:
+            value = []
+        out[key] = [str(v) for v in value if str(v)] if isinstance(value, list) else []
+    return out
+
+
+def claude_scope_args(read_dirs: Sequence[str], commands: Sequence[str], lean: bool = False) -> List[str]:
+    tools = (["Read", "Grep", "Glob"] if read_dirs else []) + (["Bash"] if commands else [])
+    # `//abs/path` is how Claude Code writes an absolute path in a rule; a Read rule also covers Grep and Glob.
+    rules = [f"Read(/{d.rstrip('/')}/**)" for d in read_dirs] + [f"Bash({c}:*)" for c in commands]
+    args = [] if lean else ["--strict-mcp-config", "--setting-sources", ""]
+    args += ["--tools", *tools, "--allowed-tools", *rules]
+    if read_dirs:
+        args += ["--add-dir", *read_dirs]
+    return args + ["--permission-mode", "dontAsk"]
+
+
+IMAGE_MAX_BYTES = 5 * 1024 * 1024
+IMAGE_MAX_COUNT = 8
+
+
+def _image_media_type(head: bytes) -> Optional[str]:
+    if head.startswith(b"\xff\xd8\xff"):
+        return "image/jpeg"
+    if head.startswith(b"\x89PNG\r\n\x1a\n"):
+        return "image/png"
+    if head[:6] in (b"GIF87a", b"GIF89a"):
+        return "image/gif"
+    if head[:4] == b"RIFF" and head[8:12] == b"WEBP":
+        return "image/webp"
+    return None
+
+
+def load_images(paths: Optional[Sequence[str]]) -> List[Dict[str, Any]]:
+    """Checked before anything is asked: the file is there, really is a jpeg/png/webp/gif, and is not too big."""
+    paths = [p for p in (paths or []) if p]
+    if len(paths) > IMAGE_MAX_COUNT:
+        raise ValueError(f"画像が多すぎます: {len(paths)}枚（{IMAGE_MAX_COUNT}枚まで）")
+    images = []
+    for raw in paths:
+        path = Path(raw).expanduser().resolve()
+        if not path.is_file():
+            raise ValueError(f"画像がありません: {path}")
+        if path.stat().st_size > IMAGE_MAX_BYTES:
+            raise ValueError(f"画像が大きすぎます（5MBまで）: {path}")
+        data = path.read_bytes()
+        media_type = _image_media_type(data[:16])
+        if not media_type:
+            raise ValueError(f"jpeg、png、webp、gif の画像ではありません: {path}")
+        images.append({"path": str(path), "media_type": media_type, "data": base64.b64encode(data).decode("ascii")})
+    return images
+
+
+def claude_image_message(prompt: str, images: Sequence[Dict[str, Any]]) -> str:
+    """One stream-json line for stdin: the pictures, then the prompt."""
+    content: List[Dict[str, Any]] = [
+        {"type": "image", "source": {"type": "base64", "media_type": img["media_type"], "data": img["data"]}} for img in images]
+    content.append({"type": "text", "text": prompt})
+    return json.dumps({"type": "user", "message": {"role": "user", "content": content}}) + "\n"
 
 
 def parse_claude_stream_result(stdout: str) -> Optional[Dict[str, Any]]:
@@ -528,7 +619,7 @@ def claude_stream_error_text(stdout: str) -> str:
 CLAUDE_ARGV_PROMPT_MAX = 100_000
 
 
-def claude_run(prompt: str, candidate: Candidate, cwd: Path, timeout: int, write: bool = False, web: bool = False, env_extra: Optional[Dict[str, str]] = None, tee_dir: Optional[Path] = None) -> AttemptResult:
+def claude_run(prompt: str, candidate: Candidate, cwd: Path, timeout: int, write: bool = False, web: bool = False, env_extra: Optional[Dict[str, str]] = None, tee_dir: Optional[Path] = None, images: Optional[Sequence[Dict[str, Any]]] = None) -> AttemptResult:
     # Always stream-json, never the plain text mode: text mode prints only the final assistant
     # message, so a reply that ran past the output-token cap (and was continued in further
     # messages) came back missing its beginning. See claude_stream_reply.
@@ -547,11 +638,24 @@ def claude_run(prompt: str, candidate: Candidate, cwd: Path, timeout: int, write
         args += ["--resume", str(uuid.UUID(held_resume))]
     elif not session and held_new:
         args += ["--session-id", str(uuid.UUID(held_new))]
+    if images:
+        args += ["--input-format", "stream-json"]
+    schema_file = (env_extra or {}).get("ONE_CHAT_SCHEMA_FILE")
+    if schema_file:
+        args += ["--json-schema", Path(schema_file).read_text(encoding="utf-8")]
     lean = claude_lean_requested(env_extra)
+    scope = scope_requested(env_extra) if not (write or web) else {"read_dirs": [], "commands": []}
+    scoped = claude_scope_args(scope["read_dirs"], scope["commands"], lean) if scope["read_dirs"] or scope["commands"] else None
+    empty = None
+    if scoped:
+        empty = None if scope["read_dirs"] else tempfile.mkdtemp(prefix="one-chat-kit-scope-")
+        cwd = Path(empty or scope["read_dirs"][0])
     if lean:
-        args += claude_lean_args(write, web,
+        args += claude_lean_args(write, web, scoped,
                                  keep_session=bool({"ONE_CHAT_REVIEWER_PROMPT", "ONE_CHAT_CLAUDE_SESSION_ID",
                                                    "ONE_CHAT_CLAUDE_RESUME"} & set(env_extra or {})))
+    elif scoped:
+        args += scoped
     else:
         # Per-agent trim for a full (non-lean) run: only the built-in tools the agent uses; MCP stays reachable
         # through ToolSearch when listed. Skills off with --disable-slash-commands.
@@ -563,7 +667,7 @@ def claude_run(prompt: str, candidate: Candidate, cwd: Path, timeout: int, write
                 args += ["--strict-mcp-config"]
         if (env_extra or {}).get("ONE_CHAT_NO_SKILLS") == "1":
             args += ["--disable-slash-commands"]
-    if lean:
+    if lean or scoped:
         pass
     elif no_tools_requested(env_extra) and not (write or web):
         args += ["--tools", "", "--strict-mcp-config"]
@@ -588,7 +692,9 @@ def claude_run(prompt: str, candidate: Candidate, cwd: Path, timeout: int, write
     if candidate.effort:
         args.extend(["--effort", candidate.effort])
     input_text = None
-    if len(prompt.encode("utf-8")) > CLAUDE_ARGV_PROMPT_MAX or sys.platform == "win32":
+    if images:
+        input_text = claude_image_message(prompt, images)
+    elif len(prompt.encode("utf-8")) > CLAUDE_ARGV_PROMPT_MAX or sys.platform == "win32":
         # too long for one command-line argument: `claude --print` reads it from stdin
         input_text = prompt
     else:
@@ -596,6 +702,8 @@ def claude_run(prompt: str, candidate: Candidate, cwd: Path, timeout: int, write
     env = {**os.environ, **(CLAUDE_LEAN_ENV if lean else {}), **(env_extra or {})}
     result = run_command(args, cwd=cwd, timeout=timeout, env=worker_environment(env), tee_dir=tee_dir, input_text=input_text)
     attempt = _claude_stream_attempt(candidate, result, args)
+    if empty:
+        shutil.rmtree(empty, ignore_errors=True)
     if session and result.code and "No conversation found with session ID:" in result.stderr:
         attempt.metadata["missing_reviewer_session"] = session
         attempt.category = "reviewer_session_missing"
@@ -645,6 +753,38 @@ def _claude_stream_attempt(candidate: Candidate, result: CommandResult, args: Se
     return AttemptResult(candidate, "ok", 0, reply or final, result.stderr, None, result.duration_seconds, metadata)
 
 
+def local_url() -> str:
+    """Where the AI on your own computer answers: Ollama's usual address, or "local_url" in settings.json (LM Studio, oMLX ...)."""
+    return str(settings.get("local_url") or "http://127.0.0.1:11434/v1").rstrip("/")
+
+
+def local_run(prompt: str, candidate: Candidate, cwd: Path, timeout: int, write: bool = False, web: bool = False, env_extra: Optional[Dict[str, str]] = None, tee_dir: Optional[Path] = None, images: Optional[Sequence[Dict[str, Any]]] = None) -> AttemptResult:
+    """Text in, text out, from an AI on your own computer. It has no tools, so it is never asked to write, search or look at pictures."""
+    start = time.perf_counter()
+    body: Dict[str, Any] = {"model": candidate.model, "messages": [{"role": "user", "content": prompt}], "stream": False}
+    schema_file = (env_extra or {}).get("ONE_CHAT_SCHEMA_FILE")
+    if schema_file:
+        body["response_format"] = {"type": "json_schema", "json_schema": {"name": "answer", "schema": json.loads(Path(schema_file).read_text(encoding="utf-8"))}}
+    asked = urllib.request.Request(local_url() + "/chat/completions", json.dumps(body).encode("utf-8"), {"Content-Type": "application/json"})
+    try:
+        with urllib.request.urlopen(asked, timeout=timeout) as answer:
+            data = json.loads(answer.read())
+        text = str(data["choices"][0]["message"]["content"] or "").strip()
+    except urllib.error.HTTPError as exc:
+        why = exc.read().decode("utf-8", "replace")[-500:]
+        return AttemptResult(candidate, "failed", 1, "", why, "model_unavailable" if exc.code == 404 else classify_error(why), time.perf_counter() - start, {})
+    except (OSError, ValueError, KeyError, IndexError) as exc:
+        why = f"{local_url()} が答えません: {exc}"
+        return AttemptResult(candidate, "failed", 1, "", why, "timeout" if "timed out" in str(exc) else "network", time.perf_counter() - start, {})
+    metadata: Dict[str, Any] = {"usage": data.get("usage")}
+    if schema_file:
+        try:
+            metadata["structured_output"] = json.loads(text)
+        except ValueError:
+            pass
+    return AttemptResult(candidate, "ok" if text else "failed", 0 if text else 1, text, "" if text else "空の答えでした", None if text else "unknown", time.perf_counter() - start, metadata)
+
+
 def _read_json_state(path: Path, default: Any) -> Any:
     try:
         return json.loads(path.read_text(encoding="utf-8"))
@@ -660,18 +800,26 @@ def _write_json_state(path: Path, data: Any) -> None:
         pass
 
 
+API_KEYS = ("ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "CODEX_API_KEY", "OPENAI_API_KEY")
+
+
 def worker_environment(env: Dict[str, str]) -> Dict[str, str]:
-    """A headless helper: it is not the chat that started it, and the watcher must not watch it."""
-    child = {k: v for k, v in env.items() if k not in ("CLAUDE_CODE_SESSION_ID", "CODEX_THREAD_ID", "CLAUDECODE")}
+    """A headless helper: it is not the chat that started it, and the watcher must not watch it.
+    A key left over from an old trial would be used without a word and billed apart from the monthly plan, so keys
+    are left out unless settings.json says "use_api_keys": true."""
+    left = ("CLAUDE_CODE_SESSION_ID", "CODEX_THREAD_ID", "CLAUDECODE") + (() if settings.get("use_api_keys") else API_KEYS)
+    child = {k: v for k, v in env.items() if k not in left}
     child["ONE_CHAT_WORKER"] = "1"
     child["ONE_CHAT_WATCHING"] = "1"
     return child
 
 
 def provider_available(provider: str) -> Tuple[bool, str]:
+    if provider == "local":
+        return True, local_url()
     binary = {"claude": CLAUDE_BIN, "codex": CODEX_BIN}.get(provider)
     if not binary:
-        return False, f"unknown login: {provider} (claude or codex)"
+        return False, f"unknown login: {provider} (claude, codex or local)"
     found = shutil.which(binary)
     return bool(found), found or f"{provider} is not installed"
 
@@ -722,7 +870,8 @@ def candidates_for(mode: str, prefer: Optional[str], allow_fallback: bool = True
 
 def run_with_router(prompt: str, *, mode: str = "proper", prefer: Optional[str] = None, cwd: Optional[Path] = None, timeout: int = 300,
                     force: bool = False, write: bool = False, web: bool = False, allow_fallback: bool = True,
-                    env_extra: Optional[Dict[str, str]] = None, tee_dir: Optional[Path] = None, run=None) -> Dict[str, Any]:
+                    env_extra: Optional[Dict[str, str]] = None, tee_dir: Optional[Path] = None,
+                    images: Optional[Sequence[Dict[str, Any]]] = None, run=None) -> Dict[str, Any]:
     """Try each route in turn. `run(candidate)` replaces the single call (the chat loop uses it)."""
     cwd = Path(cwd or os.getcwd())
     candidates = candidates_for(mode, prefer, allow_fallback)
@@ -736,7 +885,9 @@ def run_with_router(prompt: str, *, mode: str = "proper", prefer: Optional[str] 
     usable = []
     for candidate in candidates:
         there, detail = provider_available(candidate.provider)
-        if there:
+        if candidate.provider == "local" and (write or web or images):
+            skipped.append({"provider": "local", "model": candidate.model, "reason": "text_only", "message": "local は文章だけに答えます"})
+        elif there:
             usable.append(candidate)
         else:
             skipped.append({"provider": candidate.provider, "model": candidate.model, "reason": "not_installed", "message": detail})
@@ -746,8 +897,8 @@ def run_with_router(prompt: str, *, mode: str = "proper", prefer: Optional[str] 
         if run is not None:
             attempt = run(candidate)
         else:
-            worker = claude_run if candidate.provider == "claude" else codex_run
-            attempt = worker(prompt, candidate, cwd, timeout, write=write, web=web, env_extra=env_extra, tee_dir=tee_dir)
+            worker = {"claude": claude_run, "local": local_run}.get(candidate.provider, codex_run)
+            attempt = worker(prompt, candidate, cwd, timeout, write=write, web=web, env_extra=env_extra, tee_dir=tee_dir, images=images)
         attempts.append(attempt)
         ok = attempt.status == "ok" and attempt.code == 0
         note_health(candidate, None if ok else attempt.category)
@@ -758,6 +909,7 @@ def run_with_router(prompt: str, *, mode: str = "proper", prefer: Optional[str] 
                 "actual": {"provider": candidate.provider, "model": candidate.model},
                 "fallback": {"used": candidate.key != requested.key, "skipped": skipped},
                 "output_text": attempt.output_text,
+                **({"structured_output": attempt.metadata["structured_output"]} if "structured_output" in attempt.metadata else {}),
                 **({"messages": attempt.metadata["messages"]} if "messages" in attempt.metadata else {}),
                 "attempts": [attempt_to_dict(a) for a in attempts],
             }

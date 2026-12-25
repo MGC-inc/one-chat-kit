@@ -9,6 +9,8 @@ settings.json is optional. The keys, all optional:
       "user_name": "",                     // what the watcher calls you; empty = "the user"
       "ai": "claude",                      // which login to try first: claude or codex
       "modes": {"deep": ["claude:opus", "codex:default"]},   // replace a line of MODES below
+      "local_url": "http://127.0.0.1:11434/v1",   // an AI on your own computer, for the route local:<model>
+      "use_api_keys": false,               // true: an API key left in your environment is used (and billed)
       "people": "~/my-experts",            // where your experts live (default: experts/people)
       "full_access": false,                // true: --write runs without any limit (commands, every folder)
       "notify": ["my-notify", "send"],     // a command that takes one message as its last argument

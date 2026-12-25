@@ -15,6 +15,7 @@ CLIは、AIが文字で呼び出す小さなプログラムのこと。あなた
 | はじめてのCLI | スクリプト、CLI、MCPを、同じ小さな仕事で見くらべる。CLAUDE.md の重ね方も | [`first-cli/`](first-cli/README.md) |
 | 動く3Dサイトのひな形 | マウスを追って回り、スクロールするとばらける3Dのページ。自分のモデルに差し替えられる | [`3d-site/`](3d-site/README.md) |
 | 過去の会話を検索するCLI | Claude と Codex の会話から、前のやり方や決めたことを探す。質問すれば、出どころつきで答える | [`recall/`](recall/README.md) |
+| AIの呼び方を一つにまとめるCLI | スクリプトからAIを呼ぶときに、間にはさむ（ラッパー）。上限に当たったら別のAIに回し、残っていたAPIキーは外し、何件返ったかと使った量を残す | [`agent-call/`](agent-call/README.md) |
 | 専門の担当AIを作るCLI | 説明書1枚から担当AIを作れる。資料を読ませ、直されたことを覚えさせ、お客様ごとに分けられる | [`experts/`](experts/README.md) |
 | CLIの一覧を全部のチャットにつなぐCLI | 一覧は1か所。頼みごとに合うCLIや担当AIを、その場でAIに知らせる。毎回読ませている説明の長さも測れる | [`toolbox/`](toolbox/README.md) |
 | 見守りCLI | AIが途中で止まったり、それたりしたら、別のAIが一言かける。`/nudge` で、そのチャット専属の見守り役も付けられる | [`watcher/`](watcher/README.md) |

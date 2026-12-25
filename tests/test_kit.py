@@ -182,7 +182,7 @@ class Leash(unittest.TestCase):
         self.assertIn("使えません", self.refused("save", "--as", "a", "1=変更", "2=たぶん変更"))
         self.assertIn("今回渡した分に", self.refused("save", "--as", "a", "1=変更", "3=変更"))
         self.assertIn("いまの分を受け取って", self.refused("next", "--as", "b"))
-        self.assertIn("次にすること: next --as a", self.run_("save", "--as", "a", "1=変更", "2=質問"))
+        self.assertIn("次にすること: next --as a", self.run_("save", "--as", "a", "save", "--as", "a", "1=変更", "2=質問"))   # 命令ごと写した答え
         self.assertNotIn("## 答えてよい言葉", self.run_("next", "--as", "a"))       # 長い説明は一回だけ
         self.assertIn("ここで全部終わり", self.run_("save", "--as", "a", "3=変更"))
         self.assertIn("別のAI", self.refused("next", "--as", "a"))                   # 分けた人は見直せない
